@@ -20,7 +20,7 @@ privileged backend, a GTK4 desktop app, and a GNOME Shell extension.
 [![Arch](https://img.shields.io/badge/Arch-supported-1793d1?style=flat-square&logo=archlinux&logoColor=white)](#install--update)
 [![Fedora](https://img.shields.io/badge/Fedora-supported-51a2da?style=flat-square&logo=fedora&logoColor=white)](#fedora-notes)
 [![Ubuntu](https://img.shields.io/badge/Ubuntu-supported-e95420?style=flat-square&logo=ubuntu&logoColor=white)](#ubuntu--debian-notes)
-[![GNOME](https://img.shields.io/badge/GNOME-45%2B-4a86cf?style=flat-square&logo=gnome&logoColor=white)](#gnome-shell-extension)
+[![GNOME](https://img.shields.io/badge/GNOME-45%E2%80%9349-4a86cf?style=flat-square&logo=gnome&logoColor=white)](#gnome-shell-extension)
 
 </div>
 
@@ -92,7 +92,7 @@ The bootstrap script downloads the current `main` branch into a temporary direct
 | --- | --- |
 | **Main installer** | Arch-based, Fedora, and Ubuntu/Debian-based distros |
 | **Desktop app** | GTK4, installed by the main project installer |
-| **GNOME Shell extension** | GNOME Shell 45+, auto-installed by `install.sh` when GNOME is present |
+| **GNOME Shell extension** | GNOME Shell 45–49 listed in the extension manifest; auto-installed by `install.sh` when GNOME is present |
 | **Ubuntu / Debian** | Contributor-tested on Ubuntu 24.04 LTS (GNOME 46); other Debian-based distros use the same path but are less tested |
 
 ---
@@ -114,7 +114,7 @@ It is a self-contained **userspace** controller that drives the **stock** in-tre
 | --- | --- |
 | OS | 64-bit Linux with `systemd` |
 | Package manager | `pacman` (Arch), `dnf` (Fedora), or `apt-get` (Ubuntu/Debian) |
-| Desktop | GNOME Shell 45+ for the panel extension (optional) |
+| Desktop | GNOME Shell 45–49 for the panel extension (optional) |
 | Privileges | Root, for the DKMS module, sudoers rules, and systemd units |
 
 ---
@@ -362,7 +362,9 @@ gnome-extensions enable victus-control@victus
 
 </details>
 
-**Requirements:** GNOME Shell 45+, `victus-backend.service` running. On Ubuntu GNOME and other GNOME desktops the extension can be installed separately as long as the backend socket is available.
+**Requirements:** GNOME Shell 45–49 as declared in the [extension manifest](gnome-extension/metadata.json), and a running `victus-backend.service`. The extension can also be installed separately if the backend socket is available.
+
+On GNOME Shell 50 or newer (including Fedora 44 and 45), the default version check prevents the panel extension from loading even if installation succeeds. This version check does not apply to the standalone GTK app.
 
 See [gnome-extension/README.md](gnome-extension/README.md) for detailed documentation.
 
