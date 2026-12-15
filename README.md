@@ -217,10 +217,10 @@ Everything lives on one page, with a card per subsystem.
 A segmented control offers `Auto`, `Better Auto`, `Manual` and `Max`, one click each, with a line under it saying what the active profile does:
 
 - *Better Auto* keeps fans in manual PWM and adjusts RPM from temperature and utilisation — ideal for gaming or heavy workloads. It is the default on boards that support it, until you pick something else.
-- *Manual* starts at the step nearest the current fan speed. The slider shows the RPM of fan 1 and what fan 2 gets; fan 2 honours the 10 s offset automatically.
+- *Manual* starts at the step nearest the current fan speed. The slider shows the RPM of fan 1 and what fan 2 gets; fan 2 honours the 10 s offset automatically. The backend carries out both halves itself, so closing the window in between is safe; choosing another mode or speed, in any program, cancels what is left.
 - *Max* runs both fans flat out, and is tinted amber while active so it never passes for the resting state.
 
-**The profile you pick is remembered.** The backend saves it (and the manual speed, in `Manual`) to `/var/lib/victus-control/fan.conf` and applies it again when the service starts, so `Max` is still `Max` after a reboot. It does not matter whether the choice was made in the app, the panel applet or the GNOME extension. A Manual profile is saved once both fan speeds have been applied successfully. If either target cannot be restored at startup, the firmware curve takes over.
+**The profile you pick is remembered.** The backend saves it (and the manual speed, in `Manual`) to `/var/lib/victus-control/fan.conf` and applies it again when the service starts, so `Max` is still `Max` after a reboot. It does not matter whether the choice was made in the app, the panel applet or the GNOME extension. A Manual profile is saved once both fan speeds have been applied successfully. If either target cannot be restored at startup, or set when Manual is switched on from the app or the applet, the firmware curve takes over.
 
 Fan speed and temperature are shown as dials with the value and a word under each. The ring around a fan fills with its speed, and a stopped fan renders grey and says so. Temperatures count as warm from 70 °C and hot from 85 °C; both limits are marked on the thermometers.
 
@@ -379,8 +379,21 @@ meson compile -C build
 sudo meson install -C build
 ```
 
+- Tests: `meson test -C build`. They use a mock backend and temporary directories, never the fans or the keyboard. The app's tests need a display or `xvfb-run`, the applet's need `node`.
 - Smoke test (requires the backend running): `python test_backend.py`
 - The installer fetches `hp-wmi-fan-and-backlight-control`; it is git-ignored to keep the repo lean.
+
+**Setting both fans.** The firmware wants 10 s between the fans. A client should leave that to the backend and send one command:
+
+| Command | Reply |
+| --- | --- |
+| `SET_FAN_MODE MANUAL <rpm1> <rpm2>` | `OK` once Manual is on and fan 1 is set; fan 2 follows by itself |
+| `SET_FAN_SPEEDS <rpm1> <rpm2>` | the same while Manual is already active |
+| `GET_FAN_SPEEDS_RESULT` | how the latest of these went: `PENDING`, `OK`, `CANCELLED` (something newer took over) or `ERROR: …` |
+
+A mode change or a newer accepted speed for the same fan cancels a fan 2 target that is still waiting; a newer command that fails does not. `SET_FAN_MODE <mode>` and `SET_FAN_SPEED <fan> <rpm>` work as before. Backends without these commands answer `ERROR: Unknown command` or `ERROR: Invalid fan mode…` and change nothing.
+
+`GET_KBD_EFFECT_COLOR` returns the undimmed colour (`R G B`) while Breathe is running.
 
 ---
 
