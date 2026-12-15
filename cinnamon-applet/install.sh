@@ -21,6 +21,7 @@ rm -rf "$APPLET_DIR"
 mkdir -p "$APPLET_DIR"
 
 install -m 0644 "$SOURCE_DIR/applet.js"             "$APPLET_DIR/applet.js"
+install -m 0644 "$SOURCE_DIR/stylesheet.css"        "$APPLET_DIR/stylesheet.css"
 install -m 0644 "$SOURCE_DIR/metadata.json"         "$APPLET_DIR/metadata.json"
 install -m 0644 "$SOURCE_DIR/settings-schema.json"  "$APPLET_DIR/settings-schema.json"
 

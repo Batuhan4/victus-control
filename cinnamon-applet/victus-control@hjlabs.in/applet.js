@@ -8,358 +8,553 @@
  */
 
 const Applet = imports.ui.applet;
+const Atk = imports.gi.Atk;
+const Cairo = imports.cairo;
+const Clutter = imports.gi.Clutter;
 const Gio = imports.gi.Gio;
 const GLib = imports.gi.GLib;
-const St = imports.gi.St;
-const Lang = imports.lang;
+const Main = imports.ui.main;
+const Pango = imports.gi.Pango;
 const PopupMenu = imports.ui.popupMenu;
 const Settings = imports.ui.settings;
-const Main = imports.ui.main;
+const St = imports.gi.St;
+const Tooltips = imports.ui.tooltips;
 const Util = imports.misc.util;
-const Cairo = imports.cairo;
 
 const UUID = 'victus-control@hjlabs.in';
 const SOCKET_PATH = '/run/victus-control/victus_backend.sock';
+const GROUP = 'victus';
 
-const MIN_RPM = 2600;
+// The same eight steps as the desktop app.
+const MIN_RPM = 2000;
 const RPM_STEPS = 8;
 const DEFAULT_FAN_MAX_RPM = [5800, 6100];
+// The firmware ignores a fan speed that comes sooner after the other fan's.
+const FAN_GAP_SECONDS = 10;
 
-const FAN_MODE_LABELS = {
-    AUTO: 'Auto',
-    BETTER_AUTO: 'Better Auto',
-    MANUAL: 'Manual',
-    MAX: 'Max',
-};
+const WARM = 70;
+const HOT = 85;
 
-const EFFECT_LABELS = {
-    STATIC: 'Static',
-    RAINBOW: 'Rainbow',
-    BREATHE: 'Breathe',
-    FLOW: 'Flow',
-};
+const FAN_MODES = [
+    { id: 'AUTO', label: 'Auto', does: 'The firmware runs the fans',
+        tip: "The laptop's firmware runs the fans. Quietest, but slow to react to heat." },
+    { id: 'BETTER_AUTO', label: 'Better Auto', does: 'Better Auto runs the fans',
+        tip: 'Speeds up early as the laptop gets warm or busy. Best for most people.' },
+    { id: 'MANUAL', label: 'Manual', does: 'Fans fixed by you',
+        tip: 'The fans stay at the speed you set, even if the laptop gets hotter.' },
+    { id: 'MAX', label: 'Max', does: 'Fans set to full speed', loud: true,
+        tip: 'Both fans at full speed all the time. Coolest and loudest.' },
+];
+
+const EFFECTS = [
+    { id: 'STATIC', label: 'Solid', tip: 'One steady colour. Choose it in the Victus Control window.' },
+    { id: 'RAINBOW', label: 'Rainbow', tip: 'The whole keyboard moves through all colours.' },
+    { id: 'BREATHE', label: 'Breathe', tip: 'Your last colour fades in and out.' },
+    { id: 'FLOW', label: 'Flow', tip: 'The colours travel across the keyboard from left to right.' },
+];
+
+// Seconds one effect cycle takes at speed 1 and 100, as in backend/src/effects.cpp.
+const SLOWEST_PERIOD = 24;
+const FASTEST_PERIOD = 1.2;
 
 // Menu-open refresh rate. Closed-menu rate comes from settings, because the
 // panel only needs an occasional number and polling is not free.
 const ACTIVE_POLL_SECONDS = 2;
+// Longer than anything the backend does on purpose.
+const REPLY_TIMEOUT_SECONDS = 30;
+// A slider sends one command when it comes to rest, not one per pixel.
+const SLIDER_REST_MS = 250;
 
-// How many readings the menu sparklines keep. At the idle rate this is a few
-// minutes of context, which is all a panel graph is for.
-const HISTORY_POINTS = 40;
+const HISTORY_SECONDS = 600;
 
-// Categorical slots validated for CVD separation against a dark surface, the
-// same pair the desktop app uses so the two read as one product. Deliberately
-// not the amber/red used for temperature state.
+// Categorical slots validated for CVD separation, the same pair the desktop app
+// uses. Deliberately not the amber/red used for temperature state.
 const SERIES_A = [0x39 / 255, 0x87 / 255, 0xe5 / 255];   // blue
 const SERIES_B = [0xd5 / 255, 0x51 / 255, 0x81 / 255];   // magenta
 
-function encodeUint32LE(value) {
-    return new Uint8Array([
-        value & 0xff,
-        (value >> 8) & 0xff,
-        (value >> 16) & 0xff,
-        (value >> 24) & 0xff,
-    ]);
-}
-
-function decodeUint32LE(bytes) {
-    return (bytes[0] | (bytes[1] << 8) | (bytes[2] << 16) | (bytes[3] << 24)) >>> 0;
-}
-
-function writeBytesAsync(stream, bytes) {
-    return new Promise((resolve, reject) => {
-        stream.write_bytes_async(GLib.Bytes.new(bytes), GLib.PRIORITY_DEFAULT, null, (source, result) => {
-            try {
-                resolve(source.write_bytes_finish(result));
-            } catch (e) {
-                reject(e);
-            }
-        });
-    });
-}
-
-function readBytesAsync(stream, length) {
-    return new Promise((resolve, reject) => {
-        stream.read_bytes_async(length, GLib.PRIORITY_DEFAULT, null, (source, result) => {
-            try {
-                let bytes = source.read_bytes_finish(result);
-                let data = bytes.get_data();
-                resolve(data ? Uint8Array.from(data) : new Uint8Array());
-            } catch (e) {
-                reject(e);
-            }
-        });
-    });
-}
+const DIM = 205;        // opacity of secondary text; keeps more than 4.5:1
 
 function clamp(value, low, high) {
     return Math.max(low, Math.min(high, value));
 }
 
-// Inline styles, because an applet cannot assume anything about the desktop
-// theme. Fills are translucent greys and tints, and unselected text keeps the
-// theme's own colour, so the menu reads correctly on light and dark themes.
-const ACCENT_RGB = '0, 190, 230';
-const LOUD_RGB = '255, 167, 38';     // a choice with a cost: MAX is loud
-const WARN_COLOUR = '#ffa726';
-const HOT_COLOUR = '#ff4757';
-
-const TILE_STYLE = 'background-color: rgba(128, 128, 128, 0.14); border-radius: 7px; padding: 7px 4px 6px 4px;';
-const TILE_VALUE_STYLE = 'font-size: 13pt; font-weight: bold; text-align: center;';
-const TILE_CAPTION_STYLE = 'font-size: 7.5pt; font-weight: bold; text-align: center;';
-const CAPTION_STYLE = 'font-size: 7.5pt; font-weight: bold;';
-const TRACK_STYLE = 'spacing: 3px; padding: 3px; border-radius: 8px; background-color: rgba(128, 128, 128, 0.14);';
-const SEGMENT_BASE = 'padding: 5px 6px; border-radius: 6px; border: 1px solid ';
-
-/* The readings, as a row of tiles: the number large, what it is small. A glance
- * at the menu answers "how hot, how fast" without reading a sentence. */
-class StatRow extends PopupMenu.PopupBaseMenuItem {
-    constructor(specs) {
-        super({ reactive: false });
-        // A row that cannot be activated is drawn greyed out by the theme,
-        // which is right for a caption and wrong for the readings.
-        this.actor.remove_style_pseudo_class('insensitive');
-
-        this._values = {};
-        this.box = new St.BoxLayout({ style: 'spacing: 6px;' });
-
-        specs.forEach(Lang.bind(this, function (spec) {
-            let tile = new St.BoxLayout({ vertical: true, style: TILE_STYLE });
-            let value = new St.Label({ text: '--', style: TILE_VALUE_STYLE });
-            let caption = new St.Label({ text: spec.caption, style: TILE_CAPTION_STYLE });
-            caption.set_opacity(150);
-            tile.add(value, { x_fill: true });
-            tile.add(caption, { x_fill: true });
-            this._values[spec.key] = value;
-            this.box.add(tile, { expand: true, x_fill: true });
-        }));
-
-        this.addActor(this.box, { span: -1, expand: true });
-    }
-
-    // `celsius` is passed for temperatures so a hot reading changes colour and
-    // is obvious without reading the number.
-    set(key, text, celsius) {
-        let label = this._values[key];
-        if (!label)
-            return;
-
-        let colour = '';
-        if (typeof celsius === 'number' && !isNaN(celsius)) {
-            if (celsius >= 85)
-                colour = ' color: ' + HOT_COLOUR + ';';
-            else if (celsius >= 70)
-                colour = ' color: ' + WARN_COLOUR + ';';
-        }
-        label.set_text(text);
-        label.set_style(TILE_VALUE_STYLE + colour);
-    }
+function isError(reply) {
+    return reply.indexOf('ERROR') === 0;
 }
 
-/* A small dim heading that groups the rows under it. */
-class CaptionItem extends PopupMenu.PopupBaseMenuItem {
-    constructor(text) {
-        super({ reactive: false });
-        this.label = new St.Label({ text: text, style: CAPTION_STYLE });
-        this.label.set_opacity(150);
-        this.addActor(this.label, { span: -1, expand: true });
-    }
+// "ERROR: Failed to write" -> "Failed to write"
+function detailOf(reply) {
+    return reply.replace(/^ERROR:?\s*/, '') || 'no reason given';
 }
 
-/* Pick one of a few: every choice on show and one click away, where a submenu
- * needed two clicks and hid what was selected until it was opened. */
-class SegmentedRow extends PopupMenu.PopupBaseMenuItem {
-    constructor(options, onPick) {
-        super({ reactive: false });
-        // The row itself is not a menu entry, but its buttons are live, so it
-        // must not take the theme's greyed-out look.
-        this.actor.remove_style_pseudo_class('insensitive');
-
-        this._buttons = {};
-        this._selected = null;
-        this.box = new St.BoxLayout({ style: TRACK_STYLE });
-
-        options.forEach(Lang.bind(this, function (option) {
-            let button = new St.Button({
-                label: option.label,
-                reactive: true,
-                can_focus: true,
-                track_hover: true,
-            });
-            button._loud = !!option.loud;
-            button.connect('clicked', function () {
-                onPick(option.key);
-            });
-            button.connect('notify::hover', Lang.bind(this, this._restyle));
-            this._buttons[option.key] = button;
-            this.box.add(button, { expand: true, x_fill: true });
-        }));
-
-        this.addActor(this.box, { span: -1, expand: true });
-        this._restyle();
-    }
-
-    setSelected(key) {
-        if (this._selected === key)
-            return;
-        this._selected = key;
-        this._restyle();
-    }
-
-    setOptionVisible(key, visible) {
-        if (this._buttons[key])
-            this._buttons[key].visible = visible;
-    }
-
-    _restyle() {
-        for (let key in this._buttons) {
-            let button = this._buttons[key];
-            let style;
-            if (key === this._selected) {
-                let rgb = button._loud ? LOUD_RGB : ACCENT_RGB;
-                style = SEGMENT_BASE + 'rgba(' + rgb + ', 0.75); background-color: rgba(' + rgb + ', 0.26); font-weight: bold;';
-            } else if (button.hover) {
-                style = SEGMENT_BASE + 'transparent; background-color: rgba(128, 128, 128, 0.22);';
-            } else {
-                style = SEGMENT_BASE + 'transparent;';
-            }
-            button.set_style(style);
-        }
-    }
+function modeOf(id) {
+    return FAN_MODES.find(mode => mode.id === id);
 }
 
-/* A slider row with a leading icon, matching the layout of Cinnamon's own
- * brightness slider in the power applet. */
-class LabelledSlider extends PopupMenu.PopupSliderMenuItem {
-    constructor(iconName, onChanged) {
-        super(0);
+// ---- backend -----------------------------------------------------------------
 
-        this._onChanged = onChanged;
-        this._suppress = false;
+function encode(command) {
+    let text = new TextEncoder().encode(command);
+    let bytes = new Uint8Array(4 + text.length);
+    for (let i = 0; i < 4; i++)
+        bytes[i] = (text.length >> (8 * i)) & 0xff;
+    bytes.set(text, 4);
+    return bytes;
+}
 
-        this.icon = new St.Icon({
-            icon_name: iconName,
-            icon_type: St.IconType.SYMBOLIC,
-            icon_size: 16,
-        });
-        this.removeActor(this._slider);
-        this.addActor(this.icon, { span: 0 });
-        this.addActor(this._slider, { span: -1, expand: true });
+/* One connection, one command at a time, never blocking the desktop. Changes go
+ * ahead of waiting readings, so a click does not queue behind a slow refresh. */
+class Backend {
+    constructor() {
+        this._jobs = [];
+        this._busy = false;
+        this._closing = false;
+        this._connection = null;
+        this.onReconnect = null;
+    }
 
-        this.connect('value-changed', Lang.bind(this, function (item, value) {
-            if (this._suppress)
+    send(command) {
+        return new Promise((resolve, reject) => {
+            if (this._closing) {
+                reject(new Error('closed'));
                 return;
-            this._onChanged(value);
-        }));
+            }
+            this._add({ command, resolve, reject });
+            this._pump();
+        });
     }
 
-    // Set the position without triggering the change handler, so refreshing
-    // from the backend does not echo a command straight back at it.
-    setValueSilently(value) {
-        this._suppress = true;
-        this.setValue(clamp(value, 0, 1));
-        this._suppress = false;
+    _add(job) {
+        let firstReading = this._jobs.findIndex(other => other.command.indexOf('SET_') !== 0);
+        if (job.command.indexOf('SET_') === 0 && firstReading >= 0)
+            this._jobs.splice(firstReading, 0, job);
+        else
+            this._jobs.push(job);
+    }
+
+    // Finishes what is under way and delivers the changes still waiting. Closing
+    // under a running request would make the backend write to a dead socket.
+    close() {
+        this._closing = true;
+        this._jobs = this._jobs.filter(job => job.command.indexOf('SET_') === 0);
+        this._pump();
+    }
+
+    async _pump() {
+        if (this._busy)
+            return;
+        this._busy = true;
+        while (this._jobs.length > 0) {
+            let job = this._jobs.shift();
+            try {
+                job.resolve(await this._exchange(job.command));
+            } catch (e) {
+                this._disconnect();
+                job.reject(e);
+            }
+        }
+        this._busy = false;
+        if (this._closing)
+            this._disconnect();
+    }
+
+    _disconnect() {
+        if (this._connection) {
+            try {
+                this._connection.close(null);
+            } catch (e) {
+                // Already gone; nothing useful to do.
+            }
+        }
+        this._connection = null;
+    }
+
+    async _exchange(command) {
+        let bytes = encode(command);
+        let fresh = !this._connection;
+        if (fresh)
+            await this._connect();
+        try {
+            await this._write(bytes);
+        } catch (e) {
+            // The backend was restarted: nothing was delivered, so once more.
+            if (fresh)
+                throw e;
+            this._disconnect();
+            await this._connect();
+            await this._write(bytes);
+        }
+
+        let head = await this._read(4);
+        let length = (head[0] | (head[1] << 8) | (head[2] << 16) | (head[3] << 24)) >>> 0;
+        if (length > 4096)
+            throw new Error('Response too long: ' + length);
+        return new TextDecoder().decode(await this._read(length)).trim();
+    }
+
+    _connect() {
+        return new Promise((resolve, reject) => {
+            let client = new Gio.SocketClient({ timeout: REPLY_TIMEOUT_SECONDS });
+            client.connect_async(new Gio.UnixSocketAddress({ path: SOCKET_PATH }), null, (source, result) => {
+                try {
+                    this._connection = source.connect_finish(result);
+                    resolve();
+                } catch (e) {
+                    reject(e);
+                    return;
+                }
+                // A restarted backend may accept other things than before.
+                if (this.onReconnect)
+                    this.onReconnect();
+            });
+        });
+    }
+
+    async _write(bytes) {
+        let stream = this._connection.get_output_stream();
+        for (let offset = 0; offset < bytes.length;) {
+            let part = GLib.Bytes.new(bytes.subarray(offset));
+            offset += await new Promise((resolve, reject) => {
+                stream.write_bytes_async(part, GLib.PRIORITY_DEFAULT, null, (source, result) => {
+                    try {
+                        resolve(source.write_bytes_finish(result));
+                    } catch (e) {
+                        reject(e);
+                    }
+                });
+            });
+        }
+    }
+
+    async _read(length) {
+        let stream = this._connection.get_input_stream();
+        let out = new Uint8Array(length);
+        for (let offset = 0; offset < length;) {
+            let chunk = await new Promise((resolve, reject) => {
+                stream.read_bytes_async(length - offset, GLib.PRIORITY_DEFAULT, null, (source, result) => {
+                    try {
+                        resolve(source.read_bytes_finish(result).get_data() || new Uint8Array());
+                    } catch (e) {
+                        reject(e);
+                    }
+                });
+            });
+            if (chunk.length === 0)
+                throw new Error('Socket closed while reading');
+            out.set(chunk, offset);
+            offset += chunk.length;
+        }
+        return out;
     }
 }
 
-/* A compact history plot for one measure. Temperature and RPM never share a
- * plot: two unrelated scales on one grid would imply a relationship that is not
- * there, so each measure gets its own. */
-class Sparkline extends PopupMenu.PopupBaseMenuItem {
-    constructor(label, colour, unit) {
-        super({ reactive: false });
+// What is in the way, and the next step. The same words as in the desktop app.
+function explain(error) {
+    if (error.matches && error.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.PERMISSION_DENIED)) {
+        let user = GLib.get_user_name();
+        let [inGroup, hasGroup] = groupState(user);
+        if (hasGroup)
+            return { title: 'Connection refused',
+                text: 'You are in the victus group, so the access rights of the service are wrong. Restarting it sets them anew. Run in a terminal:',
+                command: 'sudo systemctl restart victus-backend' };
+        if (inGroup)
+            return { title: 'Log out and back in',
+                text: 'You were added to the victus group, but this session started before that.' };
+        return { title: 'You do not have access yet',
+            text: 'Only members of the victus group may control the fans. Run this in a terminal, then log out and back in:',
+            command: 'sudo usermod -aG ' + GROUP + ' ' + user };
+    }
+    if (error.matches && error.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.TIMED_OUT))
+        return { title: 'The service does not answer',
+            text: 'It is running but has stopped reacting. Restart it in a terminal:',
+            command: 'sudo systemctl restart victus-backend' };
+    return { title: 'The service is not running',
+        text: 'Victus Control needs the background service victus-backend. Start it in a terminal:',
+        command: 'sudo systemctl start victus-backend' };
+}
 
-        this._values = [];
+// [listed in the group, this session already has its rights]
+function groupState(user) {
+    try {
+        let read = path => new TextDecoder().decode(GLib.file_get_contents(path)[1]);
+        let entry = read('/etc/group').split('\n').map(line => line.split(':')).find(parts => parts[0] === GROUP);
+        if (!entry)
+            return [false, false];
+        let mine = /^Groups:\s*(.*)$/m.exec(read('/proc/self/status'))[1].split(/\s+/);
+        return [entry[3].split(',').indexOf(user) >= 0, mine.indexOf(entry[2]) >= 0];
+    } catch (e) {
+        return [false, false];
+    }
+}
+
+// ---- building blocks ---------------------------------------------------------
+
+function put(box, child, expand) {
+    box.add(child, { expand: !!expand, x_fill: true, y_fill: false, y_align: St.Align.MIDDLE });
+    return child;
+}
+
+function makeLabel(text, styleClass) {
+    let label = new St.Label({ text: text || '', style_class: styleClass || '' });
+    label.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+    return label;
+}
+
+// Text that breaks into lines; its class gives it a width.
+function makeText(styleClass) {
+    let label = makeLabel('', styleClass);
+    label.clutter_text.line_wrap = true;
+    label.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
+    label.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+    return label;
+}
+
+function setText(label, text) {
+    if (label.text !== text)
+        label.text = text;
+    label.visible = text !== '';
+}
+
+function makeIcon(name, size) {
+    return new St.Icon({ icon_name: name, icon_type: St.IconType.SYMBOLIC, icon_size: size });
+}
+
+function setLevel(actor, level) {
+    ['warn', 'hot'].forEach(name => {
+        if (name === level)
+            actor.add_style_class_name('victus-' + name);
+        else
+            actor.remove_style_class_name('victus-' + name);
+    });
+}
+
+// A menu row that only holds other things. The theme greys out rows that cannot
+// be activated, which is wrong for readings and for live buttons.
+function makeRow(child) {
+    let item = new PopupMenu.PopupBaseMenuItem({ reactive: false });
+    item.actor.remove_style_pseudo_class('insensitive');
+    item.actor.add_style_class_name('victus-item');
+    item.addActor(child, { span: -1, expand: true });
+    return item;
+}
+
+function makeButton({ text, icon, tip, quiet, onClick }) {
+    let box = new St.BoxLayout({ style_class: 'victus-button-box' });
+    let button = new St.Button({ style_class: 'victus-button', can_focus: true, reactive: true, track_hover: true, child: box });
+    if (quiet)
+        button.add_style_class_name('victus-quiet');
+    if (icon)
+        put(box, makeIcon(icon, 16));
+    if (text) {
+        button.textLabel = makeLabel(text);
+        put(box, button.textLabel);
+    }
+    if (tip)
+        button.tooltip = new Tooltips.Tooltip(button, tip);
+    button.accessible_name = text || tip;
+    button.connect('clicked', onClick);
+    return button;
+}
+
+/* Pick one of a few: every choice on show and one click away. */
+class Segments {
+    constructor(options, onPick) {
+        this.actor = new St.Widget({ style_class: 'victus-segments victus-column',
+            layout_manager: new Clutter.BoxLayout({ homogeneous: true, spacing: 3 }) });
+        this._buttons = {};
+        options.forEach(option => {
+            let button = new St.Button({ style_class: 'victus-segment', child: makeLabel(option.label),
+                can_focus: true, reactive: true, track_hover: true, x_expand: true });
+            if (option.loud)
+                button.add_style_class_name('victus-loud');
+            button.accessible_role = Atk.Role.RADIO_BUTTON;
+            button.accessible_name = option.label;
+            button.tooltip = new Tooltips.Tooltip(button, option.tip);
+            button.connect('clicked', () => {
+                if (this.selected !== option.id)
+                    onPick(option.id);
+            });
+            this._buttons[option.id] = button;
+            this.actor.add_child(button);
+        });
+        this.row = makeRow(this.actor);
+    }
+
+    select(id) {
+        if (this.selected === id)
+            return;
+        this.selected = id;
+        for (let key in this._buttons) {
+            let on = key === id, button = this._buttons[key];
+            if (on) {
+                button.add_style_pseudo_class('selected');
+                button.add_accessible_state(Atk.StateType.CHECKED);
+            } else {
+                button.remove_style_pseudo_class('selected');
+                button.remove_accessible_state(Atk.StateType.CHECKED);
+            }
+        }
+    }
+
+    offer(id, visible) {
+        this._buttons[id].visible = visible;
+    }
+}
+
+/* Icon, slider and the value in words. `steps` is the number of positions;
+ * onRest runs once, when the slider has not moved for a moment. */
+class ValueSlider {
+    constructor({ icon, name, steps, format, onRest }) {
+        this._steps = steps;
+        this._format = format;
+        this._onRest = onRest;
+        this._timer = 0;
+        this.step = 0;
+
+        this.row = new PopupMenu.PopupSliderMenuItem(0);
+        this.row.actor.add_style_class_name('victus-item');
+        this.row.actor.accessible_name = name;
+        let slider = this.row._slider;
+        this.row.removeActor(slider);
+        let box = new St.BoxLayout({ style_class: 'victus-slider victus-column' });
+        this.tooltip = new Tooltips.Tooltip(box, name);
+        put(box, makeIcon(icon, 16));
+        put(box, slider, true);
+        this._value = makeLabel('', 'victus-slider-value');
+        put(box, this._value);
+        this.row.addActor(box, { span: -1, expand: true });
+
+        this.row.connect('value-changed', (item, value) => {
+            let step = Math.round(value * (steps - 1));
+            // Keys and the wheel move by less than one step of a coarse slider.
+            if (!item._dragging && step === this.step)
+                step = clamp(step + Math.sign(value - this.step / (steps - 1)), 0, steps - 1);
+            this._show(step);
+            if (this._timer)
+                GLib.source_remove(this._timer);
+            this._timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, SLIDER_REST_MS, () => {
+                this._timer = 0;
+                this._onRest(this.step);
+                return GLib.SOURCE_REMOVE;
+            });
+        });
+    }
+
+    // The user is moving it, or has just done so.
+    get moving() {
+        return this._timer !== 0 || this.row._dragging;
+    }
+
+    _show(step) {
+        this.step = step;
+        this.row.setValue(step / (this._steps - 1));
+        this._value.text = this._format(step);
+    }
+
+    // From the backend; sends nothing back.
+    set(step) {
+        if (!this.moving)
+            this._show(clamp(Math.round(step), 0, this._steps - 1));
+    }
+
+    cancel() {
+        if (this._timer)
+            GLib.source_remove(this._timer);
+        this._timer = 0;
+    }
+}
+
+/* The last ten minutes of one measure. Temperature and RPM never share a plot:
+ * two unrelated scales on one grid would imply a relationship that is not there. */
+class History {
+    constructor(title, colour, minSpan, roundTo) {
+        this._title = title;
         this._colour = colour;
-        this._unit = unit;
-        this._label = label;
-
-        this.area = new St.DrawingArea({ style_class: 'victus-sparkline' });
-        this.area.set_width(230);
-        this.area.set_height(42);
-        this.area.connect('repaint', Lang.bind(this, this._repaint));
-        this.addActor(this.area, { span: -1, expand: true });
+        this._minSpan = minSpan;
+        this._roundTo = roundTo;
+        this._points = [];
+        this.area = new St.DrawingArea({ style_class: 'victus-graph' });
+        this.area.connect('repaint', () => this._repaint());
+        this.row = makeRow(this.area);
     }
 
     push(value) {
-        if (typeof value !== 'number' || isNaN(value))
-            return;
-        this._values.push(value);
-        while (this._values.length > HISTORY_POINTS)
-            this._values.shift();
+        let now = GLib.get_monotonic_time() / 1e6;
+        this._points.push([now, value]);
+        while (this._points[0][0] < now - HISTORY_SECONDS)
+            this._points.shift();
         this.area.queue_repaint();
     }
 
-    _repaint(area) {
-        let cr = area.get_context();
-        let [width, height] = area.get_surface_size();
+    _repaint() {
+        let cr = this.area.get_context();
+        let [width, height] = this.area.get_surface_size();
+        let ink = this.area.get_theme_node().get_foreground_color();
+        let scale = global.ui_scale || 1;
+        let inkAt = alpha => cr.setSourceRGBA(ink.red / 255, ink.green / 255, ink.blue / 255, alpha);
+        let text = (string, x, y, align) => {
+            let extents = cr.textExtents(string);
+            cr.moveTo(x - extents.xAdvance * align, y);
+            cr.showText(string);
+        };
 
-        let padLeft = 4, padRight = 42, padTop = 10, padBottom = 3;
-        let plotW = width - padLeft - padRight;
-        let plotH = height - padTop - padBottom;
-
-        // Caption sits above the trace rather than beside it, so the plot keeps
-        // its width in a narrow menu.
+        let left = 36 * scale, right = width - 44 * scale, top = 24 * scale, bottom = height - 17 * scale;
         cr.selectFontFace('sans', Cairo.FontSlant.NORMAL, Cairo.FontWeight.NORMAL);
-        cr.setFontSize(8);
-        cr.setSourceRGBA(0.49, 0.55, 0.64, 0.9);
-        cr.moveTo(padLeft, 8);
-        cr.showText(this._label);
+        cr.setFontSize(11 * scale);
+        inkAt(0.85);
+        text(this._title, 0, 12 * scale, 0);
 
-        if (this._values.length < 2) {
+        if (this._points.length < 2) {
+            text('Collecting readings…', (left + right) / 2, (top + bottom) / 2, 0.5);
             cr.$dispose();
             return;
         }
 
-        // Fit the range to the data: a fan sitting near its ceiling draws as a
-        // flat line on a zero-based axis, hiding the variation worth seeing.
-        let lo = Math.min.apply(null, this._values);
-        let hi = Math.max.apply(null, this._values);
-        let span = hi - lo;
-        let minSpan = this._unit === '%' ? 10 : (this._unit === '' ? 400 : 10);
-        if (span < minSpan) {
-            let extra = (minSpan - span) / 2;
-            lo -= extra;
-            hi += extra;
-        } else {
-            lo -= span * 0.15;
-            hi += span * 0.15;
-        }
-        if (hi <= lo)
-            hi = lo + 1;
+        // Fitted to the data: a fan near its ceiling would be a flat line on an
+        // axis from zero, hiding the variation worth seeing.
+        let values = this._points.map(point => point[1]);
+        let low = Math.min.apply(null, values), high = Math.max.apply(null, values);
+        let spare = Math.max(0, this._minSpan - (high - low)) / 2;
+        low = Math.max(0, Math.floor((low - spare) / this._roundTo) * this._roundTo);
+        high = Math.ceil((high + spare) / this._roundTo) * this._roundTo;
 
-        let stepX = plotW / (HISTORY_POINTS - 1);
-        let offset = HISTORY_POINTS - this._values.length;
+        let now = GLib.get_monotonic_time() / 1e6;
+        let toX = time => right - (now - time) / HISTORY_SECONDS * (right - left);
+        let toY = value => bottom - (value - low) / (high - low) * (bottom - top);
 
-        cr.setLineWidth(2);
+        cr.setLineWidth(scale);
+        [low, high].forEach(value => {
+            inkAt(0.2);
+            cr.moveTo(left, Math.round(toY(value)) + 0.5);
+            cr.lineTo(right, Math.round(toY(value)) + 0.5);
+            cr.stroke();
+            inkAt(0.75);
+            text(String(value), left - 6 * scale, toY(value) + 4 * scale, 1);
+        });
+        text('10 min ago', left, height - 2 * scale, 0);
+        text('now', right, height - 2 * scale, 1);
+
+        cr.setLineWidth(2 * scale);
         cr.setLineJoin(Cairo.LineJoin.ROUND);
         cr.setSourceRGBA(this._colour[0], this._colour[1], this._colour[2], 1);
-        for (let i = 0; i < this._values.length; i++) {
-            let x = padLeft + (offset + i) * stepX;
-            let y = padTop + plotH - ((this._values[i] - lo) / (hi - lo)) * plotH;
+        this._points.forEach((point, i) => {
             if (i === 0)
-                cr.moveTo(x, y);
+                cr.moveTo(toX(point[0]), toY(point[1]));
             else
-                cr.lineTo(x, y);
-        }
+                cr.lineTo(toX(point[0]), toY(point[1]));
+        });
         cr.stroke();
 
-        // Latest value as a direct label, so the number is readable without a
-        // tooltip the panel cannot offer.
-        let last = this._values[this._values.length - 1];
-        let lastX = padLeft + (HISTORY_POINTS - 1) * stepX;
-        let lastY = padTop + plotH - ((last - lo) / (hi - lo)) * plotH;
-
-        cr.arc(lastX, lastY, 2.5, 0, 2 * Math.PI);
+        let last = this._points[this._points.length - 1];
+        cr.arc(toX(last[0]), toY(last[1]), 3 * scale, 0, 2 * Math.PI);
         cr.fill();
-
-        cr.setFontSize(10);
-        cr.moveTo(lastX + 5, Math.min(Math.max(lastY + 3, padTop + 8), height - 2));
-        cr.showText(String(Math.round(last)) + this._unit);
-
+        inkAt(1);
+        text(String(Math.round(last[1])), toX(last[0]) + 7 * scale, toY(last[1]) + 4 * scale, 0);
         cr.$dispose();
     }
 }
+
+// ---- applet ------------------------------------------------------------------
 
 class VictusApplet extends Applet.TextIconApplet {
     _init(metadata, orientation, panelHeight, instanceId) {
@@ -370,535 +565,602 @@ class VictusApplet extends Applet.TextIconApplet {
         this.set_applet_label('');
         this.set_applet_tooltip('Victus Control');
 
-        this._connection = null;
-        this._inputStream = null;
-        this._outputStream = null;
-        this._commandQueue = Promise.resolve();
         this._destroyed = false;
         this._pollSource = 0;
-        this._needsProbe = false;
+        this._fan2Timer = 0;
+        this._copiedTimer = 0;
+        this._refreshing = false;
+        this._needsProbe = true;
+        this._changes = 0;          // counts what the user changed; older answers are ignored
 
-        this._fanMode = 'AUTO';
-        this._effect = 'STATIC';
-        this._effectSpeed = 50;
+        this._fanMode = '';
+        this._effect = '';
         // SUPPORTED | UNSUPPORTED | DISABLED, from GET_FAN_TARGET_SUPPORT.
         this._fanSupport = 'SUPPORTED';
-        this._keyboardZones = 'SINGLE_ZONE';
+        this._keyboard = 'SINGLE_ZONE';
+        this._hasColours = true;
         this._fanMaxRpm = DEFAULT_FAN_MAX_RPM.slice();
+        this._level = '';
+
+        this._backend = new Backend();
+        this._backend.onReconnect = () => { this._needsProbe = true; };
 
         this.settings = new Settings.AppletSettings(this, UUID, instanceId);
         this.settings.bind('panel-display', 'panelDisplay', () => this._refresh());
         this.settings.bind('idle-poll-seconds', 'idlePollSeconds', () => this._reschedule());
-        this.settings.bind('show-graphs', 'showGraphs', () => this._applyGraphVisibility());
+        this.settings.bind('show-graphs', 'showGraphs', () => this._showParts());
 
         this.menuManager = new PopupMenu.PopupMenuManager(this);
         this.menu = new Applet.AppletPopupMenu(this, orientation);
         this.menuManager.addMenu(this.menu);
-
         this._buildMenu();
 
-        this.menu.connect('open-state-changed', Lang.bind(this, function (menu, isOpen) {
+        this.menu.connect('open-state-changed', (menu, isOpen) => {
             this._menuOpen = isOpen;
             this._reschedule();
-            if (isOpen)
+            if (isOpen) {
                 this._refresh();
-        }));
+            } else {
+                // An old error is not news next time.
+                if (!this._fan2Timer)
+                    this._setFanNote('');
+                this._setKbdNote('');
+            }
+        });
 
-        // Ask the backend what this board can actually do before showing
-        // controls for it, then start the slow panel refresh.
-        this._applyGraphVisibility();
-        this._probeCapabilities();
+        this._refresh();
         this._reschedule();
     }
 
     // ---- menu ---------------------------------------------------------------
 
     _buildMenu() {
-        // --- Readings ---
-        this._stats = new StatRow([
-            { key: 'cpu', caption: 'CPU' },
-            { key: 'gpu', caption: 'GPU' },
-            { key: 'fan1', caption: 'FAN 1' },
-            { key: 'fan2', caption: 'FAN 2' },
-        ]);
-        this.menu.addMenuItem(this._stats);
+        this.menu.box.add_style_class_name('victus-menu');
 
-        // Only shown when there is something to say: the backend is down.
-        this._statusItem = new PopupMenu.PopupMenuItem('Connecting to victus-backend…', { reactive: false });
-        this.menu.addMenuItem(this._statusItem);
+        // The answer: is it cool enough, and who runs the fans.
+        let hero = new St.BoxLayout({ style_class: 'victus-hero' });
+        this._heroIcon = makeIcon('content-loading-symbolic', 22);
+        this._badge = new St.Bin({ style_class: 'victus-badge', child: this._heroIcon });
+        let words = new St.BoxLayout({ vertical: true });
+        this._title = makeLabel('Connecting…', 'victus-title');
+        this._detail = makeText('victus-hero-text');
+        this._detail.opacity = DIM;
+        words.add(this._title);
+        words.add(this._detail);
+        put(hero, this._badge);
+        put(hero, words, true);
+        this.menu.addMenuItem(makeRow(hero));
+        setText(this._detail, '');
 
-        // History sparklines, one per measure.
-        this._tempGraph = new Sparkline('CPU TEMPERATURE', SERIES_A, '\u00b0C');
-        this._fanGraph = new Sparkline('FAN 1 SPEED', SERIES_B, '');
-        this.menu.addMenuItem(this._tempGraph);
-        this.menu.addMenuItem(this._fanGraph);
+        this._helpButton = makeButton({ text: 'Switch', onClick: () => this._setFanMode(this._helpMode) });
+        this._helpButton.add_style_class_name('victus-primary');
+        this._helpRow = makeRow(this._helpButton);
+        this.menu.addMenuItem(this._helpRow);
 
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        // Instead of everything below while the backend cannot be reached.
+        this._command = makeText('victus-command');
+        this._copyButton = makeButton({ text: 'Copy the command', icon: 'edit-copy-symbolic', onClick: () => this._copyCommand() });
+        this._commandRow = makeRow(this._command);
+        this._copyRow = makeRow(this._copyButton);
+        this.menu.addMenuItem(this._commandRow);
+        this.menu.addMenuItem(this._copyRow);
 
-        // --- Cooling ---
-        this._fanCaption = new CaptionItem('FAN MODE');
-        this.menu.addMenuItem(this._fanCaption);
-
-        this._fanModeRow = new SegmentedRow([
-            { key: 'AUTO', label: FAN_MODE_LABELS.AUTO },
-            { key: 'BETTER_AUTO', label: FAN_MODE_LABELS.BETTER_AUTO },
-            { key: 'MANUAL', label: FAN_MODE_LABELS.MANUAL },
-            { key: 'MAX', label: FAN_MODE_LABELS.MAX, loud: true },
-        ], Lang.bind(this, this._setFanMode));
-        this.menu.addMenuItem(this._fanModeRow);
-
-        this._fanSpeedSlider = new LabelledSlider('weather-windy-symbolic', Lang.bind(this, function (value) {
-            this._setFanSpeed(value);
-        }));
-        this.menu.addMenuItem(this._fanSpeedSlider);
-        this._fanSpeedSlider.actor.hide();
-
-        this._fanNoteItem = new CaptionItem('');
-        this.menu.addMenuItem(this._fanNoteItem);
-        this._fanNoteItem.actor.hide();
-
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-
-        // --- Keyboard backlight ---
-        this._kbdSwitch = new PopupMenu.PopupSwitchMenuItem('Keyboard backlight', false);
-        this._kbdSwitch.connect('toggled', Lang.bind(this, function (item, state) {
-            this._setKeyboardBrightness(state ? 255 : 0);
-        }));
-        this.menu.addMenuItem(this._kbdSwitch);
-
-        this._kbdSlider = new LabelledSlider('keyboard-brightness-symbolic', Lang.bind(this, function (value) {
-            this._setKeyboardBrightness(Math.round(value * 255));
-        }));
-        this.menu.addMenuItem(this._kbdSlider);
-
-        this._effectRow = new SegmentedRow([
-            { key: 'STATIC', label: EFFECT_LABELS.STATIC },
-            { key: 'RAINBOW', label: EFFECT_LABELS.RAINBOW },
-            { key: 'BREATHE', label: EFFECT_LABELS.BREATHE },
-            { key: 'FLOW', label: EFFECT_LABELS.FLOW },
-        ], Lang.bind(this, this._setEffect));
-        this.menu.addMenuItem(this._effectRow);
-
-        this._effectSpeedSlider = new LabelledSlider('media-playlist-repeat-symbolic', Lang.bind(this, function (value) {
-            this._setEffectSpeed(Math.round(1 + value * 99));
-        }));
-        this.menu.addMenuItem(this._effectSpeedSlider);
-        this._effectSpeedSlider.actor.hide();
-
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-
-        // Housekeeping lives at the bottom, out of the way of the controls.
-        this._graphSwitch = new PopupMenu.PopupSwitchMenuItem('History graphs', true);
-        this._graphSwitch.connect('toggled', Lang.bind(this, function (item, state) {
-            this.showGraphs = state;
-            this.settings.setValue('show-graphs', state);
-            this._applyGraphVisibility();
-        }));
-        this.menu.addMenuItem(this._graphSwitch);
-
-        let openItem = new PopupMenu.PopupIconMenuItem('Open Victus Control', 'preferences-system-symbolic', St.IconType.SYMBOLIC);
-        openItem.connect('activate', function () {
-            Util.spawnCommandLine('victus-control');
+        // Readings
+        let tiles = new St.Widget({ style_class: 'victus-column',
+            layout_manager: new Clutter.BoxLayout({ homogeneous: true, spacing: 6 }) });
+        this._tiles = {};
+        [['cpu', 'CPU'], ['gpu', 'GPU'], ['fan1', 'Fan 1'], ['fan2', 'Fan 2']].forEach(([key, name]) => {
+            let tile = new St.BoxLayout({ vertical: true, style_class: 'victus-tile', x_expand: true });
+            let parts = { tile, value: makeLabel('–', 'victus-value'), note: makeLabel('', 'victus-small') };
+            let caption = makeLabel(name, 'victus-small');
+            caption.opacity = parts.note.opacity = DIM;
+            [caption, parts.value, parts.note].forEach(label => {
+                tile.add(label, { x_fill: false, x_align: St.Align.MIDDLE });
+            });
+            this._tiles[key] = parts;
+            tiles.add_child(tile);
         });
-        this.menu.addMenuItem(openItem);
+        this._tilesRow = makeRow(tiles);
+        this.menu.addMenuItem(this._tilesRow);
+
+        // Fans
+        this._fanCaption = makeRow(makeLabel('Fan mode', 'victus-section'));
+        this._fanCaption.actor.add_style_class_name('victus-group');
+        this.menu.addMenuItem(this._fanCaption);
+        this._fanModes = new Segments(FAN_MODES, mode => this._setFanMode(mode));
+        this.menu.addMenuItem(this._fanModes.row);
+        this._fanSlider = new ValueSlider({ icon: 'weather-windy-symbolic', name: 'Speed of both fans', steps: RPM_STEPS,
+            format: step => this._rpm(0, step) + ' RPM', onRest: step => this._setFanSpeed(step) });
+        this.menu.addMenuItem(this._fanSlider.row);
+        this._fanNote = makeText('victus-wrap');
+        this._fanNoteRow = makeRow(this._fanNote);
+        this.menu.addMenuItem(this._fanNoteRow);
+
+        // Keyboard
+        this._kbdSwitch = new PopupMenu.PopupSwitchMenuItem('Keyboard light', false);
+        this._kbdSwitch.actor.add_style_class_name('victus-item');
+        this._kbdSwitch.actor.add_style_class_name('victus-group');
+        this._kbdSwitch.label.add_style_class_name('victus-section');
+        this._kbdSwitch.connect('toggled', (item, on) => this._setBrightness(on ? 255 : 0));
+        this.menu.addMenuItem(this._kbdSwitch);
+        this._kbdSlider = new ValueSlider({ icon: 'keyboard-brightness-symbolic', name: 'Brightness', steps: 256,
+            format: step => Math.round(step / 2.55) + ' %', onRest: step => this._setBrightness(step) });
+        this.menu.addMenuItem(this._kbdSlider.row);
+        this._effects = new Segments(EFFECTS, effect => this._setEffect(effect));
+        this.menu.addMenuItem(this._effects.row);
+        this._speedSlider = new ValueSlider({ icon: 'media-playlist-repeat-symbolic', name: 'Speed of the effect', steps: 100,
+            format: step => 'every ' + Math.round(SLOWEST_PERIOD + step / 99 * (FASTEST_PERIOD - SLOWEST_PERIOD)) + ' s',
+            onRest: step => this._setEffectSpeed(step + 1) });
+        this._speedSlider.set(49);
+        this.menu.addMenuItem(this._speedSlider.row);
+        this._kbdNote = makeText('victus-wrap');
+        this._kbdNoteRow = makeRow(this._kbdNote);
+        this.menu.addMenuItem(this._kbdNoteRow);
+
+        // History
+        this._tempHistory = new History('CPU temperature, °C', SERIES_A, 10, 5);
+        this._fanHistory = new History('Fan 1 speed, RPM', SERIES_B, 400, 100);
+        this.menu.addMenuItem(this._tempHistory.row);
+        this.menu.addMenuItem(this._fanHistory.row);
+
+        // Footer
+        let footer = new St.BoxLayout({ style_class: 'victus-column' });
+        put(footer, makeButton({ text: 'Open Victus Control', icon: 'preferences-system-symbolic', quiet: true,
+            tip: 'Keyboard colours and longer charts', onClick: () => {
+                this.menu.close();
+                Util.spawnCommandLine('victus-control');
+            } }));
+        footer.add(new St.Widget(), { expand: true });
+        this._graphButton = makeButton({ text: 'History', icon: 'document-open-recent-symbolic', quiet: true,
+            tip: 'Show or hide the last ten minutes',
+            onClick: () => {
+                this.showGraphs = !this.showGraphs;
+                this.settings.setValue('show-graphs', this.showGraphs);
+                this._showParts();
+            } });
+        put(footer, this._graphButton);
+        this._footer = makeRow(footer);
+        this._footer.actor.add_style_class_name('victus-group');
+        this.menu.addMenuItem(this._footer);
+
+        this._setFanNote('');
+        this._setKbdNote('');
+        this._showParts();
     }
 
-    _applyGraphVisibility() {
-        let show = this.showGraphs !== false;
-        if (this._tempGraph)
-            this._tempGraph.actor.visible = show;
-        if (this._fanGraph)
-            this._fanGraph.actor.visible = show;
-        if (this._graphSwitch)
-            this._graphSwitch.setToggleState(show);
+    // Only what this laptop has and what does something right now.
+    _showParts() {
+        let up = this._connected === true;
+        let modes = up && this._fanSupport !== 'DISABLED';
+        let keyboard = up && this._keyboard !== 'NONE';
+        let graphs = up && this.showGraphs !== false;
+        let show = (row, visible) => { row.actor.visible = visible; };
+
+        show(this._commandRow, this._connected === false && this._command.text !== '');
+        show(this._copyRow, this._connected === false && this._command.text !== '');
+        show(this._tilesRow, up);
+        show(this._helpRow, up && !!this._helpMode);
+
+        show(this._fanCaption, up);
+        show(this._fanModes.row, modes);
+        // MANUAL and Better Auto both steer through fan*_target, which an
+        // UNSUPPORTED board does not expose.
+        this._fanModes.offer('MANUAL', this._fanSupport === 'SUPPORTED');
+        this._fanModes.offer('BETTER_AUTO', this._fanSupport === 'SUPPORTED');
+        show(this._fanSlider.row, modes && this._fanSupport === 'SUPPORTED' && this._fanMode === 'MANUAL');
+        show(this._fanNoteRow, up && this._fanNote.text !== '');
+
+        show(this._kbdSwitch, keyboard);
+        // Four-zone keyboards only know on and off.
+        show(this._kbdSlider.row, keyboard && this._keyboard !== 'FOUR_ZONE');
+        show(this._effects.row, keyboard && this._hasColours);
+        this._effects.offer('FLOW', this._keyboard === 'FOUR_ZONE');
+        show(this._speedSlider.row, keyboard && this._hasColours && this._effect !== '' && this._effect !== 'STATIC');
+        show(this._kbdNoteRow, keyboard && this._kbdNote.text !== '');
+
+        show(this._tempHistory.row, graphs);
+        show(this._fanHistory.row, graphs);
+        this._graphButton.visible = up;
+        this._graphButton.checked = graphs;
+    }
+
+    // Under the fan modes: what the mode does, or what went wrong.
+    _setFanNote(error, progress) {
+        let mode = modeOf(this._fanMode);
+        let text = error || progress || (mode ? mode.tip : '');
+        if (!error && !progress && this._fanSupport === 'DISABLED')
+            text = 'Fan control is switched off on this laptop (VICTUS_NO_FAN_CONTROL=1), so the firmware runs the fans.';
+        else if (!error && !progress && this._fanSupport === 'UNSUPPORTED')
+            text += " This laptop's firmware does not accept fan speeds, so Better Auto and Manual are missing.";
+        this._setNote(this._fanNote, this._fanNoteRow, text.trim(), !!error);
+    }
+
+    _setKbdNote(error) {
+        this._setNote(this._kbdNote, this._kbdNoteRow, error, !!error);
+    }
+
+    _setNote(label, row, text, isProblem) {
+        label.style_class = isProblem ? 'victus-error' : 'victus-wrap';
+        label.opacity = isProblem ? 255 : DIM;
+        label.text = text;
+        row.actor.visible = this._connected === true && text !== '';
+    }
+
+    _copyCommand() {
+        St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, this._command.text);
+        this._copyButton.textLabel.text = 'Copied';
+        if (this._copiedTimer)
+            GLib.source_remove(this._copiedTimer);
+        this._copiedTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 2, () => {
+            this._copiedTimer = 0;
+            this._copyButton.textLabel.text = 'Copy the command';
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     on_applet_clicked() {
         this.menu.toggle();
     }
 
-    // ---- backend ------------------------------------------------------------
-
-    _ensureConnection() {
-        return new Promise((resolve, reject) => {
-            try {
-                if (this._connection && !this._connection.is_closed()) {
-                    resolve(this._connection);
-                    return;
-                }
-
-                let client = new Gio.SocketClient();
-                let address = new Gio.UnixSocketAddress({ path: SOCKET_PATH });
-
-                client.connect_async(address, null, Lang.bind(this, function (source, result) {
-                    try {
-                        this._connection = source.connect_finish(result);
-                        this._outputStream = this._connection.get_output_stream();
-                        this._inputStream = this._connection.get_input_stream();
-                        resolve(this._connection);
-                    } catch (e) {
-                        reject(e);
-                    }
-                }));
-            } catch (e) {
-                reject(e);
-            }
-        });
-    }
-
-    _resetConnection() {
-        try {
-            if (this._connection && !this._connection.is_closed())
-                this._connection.close(null);
-        } catch (e) {
-            // Already gone; nothing useful to do.
-        }
-        this._connection = null;
-        this._inputStream = null;
-        this._outputStream = null;
-
-        // A dropped connection usually means the backend restarted, and what it
-        // accepts can differ afterwards - enabling or removing the fan-control
-        // drop-in flips GET_FAN_TARGET_SUPPORT between DISABLED and UNSUPPORTED.
-        // Re-probe rather than trusting what was learned at load.
-        this._needsProbe = true;
-    }
-
-    async _writeAll(bytes) {
-        let offset = 0;
-        while (offset < bytes.length) {
-            let written = await writeBytesAsync(this._outputStream, bytes.subarray(offset));
-            if (written <= 0)
-                throw new Error('Socket write returned no data');
-            offset += written;
-        }
-    }
-
-    async _readExact(length) {
-        let out = new Uint8Array(length);
-        let offset = 0;
-        while (offset < length) {
-            let chunk = await readBytesAsync(this._inputStream, length - offset);
-            if (chunk.length === 0)
-                throw new Error('Socket closed while reading');
-            out.set(chunk, offset);
-            offset += chunk.length;
-        }
-        return out;
-    }
-
-    // Commands are serialised: the backend answers one request per connection
-    // at a time, and interleaving them would mismatch replies to senders.
-    _send(command) {
-        let run = Lang.bind(this, async function () {
-            if (this._destroyed)
-                throw new Error('Applet destroyed');
-
-            await this._ensureConnection();
-            try {
-                let payload = new TextEncoder().encode(command);
-                await this._writeAll(encodeUint32LE(payload.length));
-                await this._writeAll(payload);
-
-                let length = decodeUint32LE(await this._readExact(4));
-                if (length > 4096)
-                    throw new Error('Response too long: ' + length);
-
-                return new TextDecoder().decode(await this._readExact(length));
-            } catch (e) {
-                this._resetConnection();
-                throw e;
-            }
-        });
-
-        this._commandQueue = this._commandQueue.then(run, run);
-        return this._commandQueue;
-    }
-
-    // ---- capability probe ---------------------------------------------------
-
-    _probeCapabilities() {
-        (async () => {
-            try {
-                let support = (await this._send('GET_FAN_TARGET_SUPPORT')).trim();
-                if (support === 'SUPPORTED' || support === 'UNSUPPORTED' || support === 'DISABLED')
-                    this._fanSupport = support;
-            } catch (e) {
-                // Older backends do not know this command; assume supported and
-                // let the set call report the failure instead.
-                this._fanSupport = 'SUPPORTED';
-            }
-
-            try {
-                let type = await this._send('GET_KEYBOARD_TYPE');
-                if (type.indexOf('ERROR') === -1)
-                    this._keyboardZones = type.trim();
-            } catch (e) {
-                // Leave the default.
-            }
-
-            for (let fan = 1; fan <= 2; fan++) {
-                try {
-                    let max = await this._send('GET_FAN_MAX_SPEED ' + fan);
-                    let parsed = parseInt(max, 10);
-                    if (!isNaN(parsed) && parsed > MIN_RPM)
-                        this._fanMaxRpm[fan - 1] = parsed;
-                } catch (e) {
-                    // Keep the default maximum.
-                }
-            }
-
-            // Match what the backend will actually accept, so the menu never
-            // offers something that comes back as an error:
-            //   DISABLED    - fan control is off entirely; no mode can be set.
-            //   UNSUPPORTED - MANUAL and Better Auto both steer through
-            //                 fan*_target, which this board does not expose.
-            // Reset first: a re-probe after a backend restart may be relaxing
-            // restrictions, not adding them.
-            this._fanNoteItem.actor.hide();
-            this._fanCaption.actor.show();
-            this._fanModeRow.actor.show();
-            this._fanModeRow.setOptionVisible('MANUAL', true);
-            this._fanModeRow.setOptionVisible('BETTER_AUTO', true);
-
-            if (this._fanSupport === 'DISABLED') {
-                this._fanCaption.actor.hide();
-                this._fanModeRow.actor.hide();
-                this._fanSpeedSlider.actor.hide();
-                this._fanNoteItem.label.text = 'Fan control is off; the firmware runs the fans';
-                this._fanNoteItem.actor.show();
-            } else if (this._fanSupport === 'UNSUPPORTED') {
-                // Nothing to explain in the menu: the two profiles this board
-                // cannot run are simply not offered.
-                this._fanModeRow.setOptionVisible('MANUAL', false);
-                this._fanModeRow.setOptionVisible('BETTER_AUTO', false);
-                this._fanSpeedSlider.actor.hide();
-            }
-
-            // FLOW needs zones for the colour to travel across.
-            this._effectRow.setOptionVisible('FLOW', this._keyboardZones === 'FOUR_ZONE');
-
-            // NONE: the board has no keyboard backlight, so there is nothing
-            // for the lighting controls to drive.
-            let hasBacklight = this._keyboardZones !== 'NONE';
-            this._kbdSwitch.actor.visible = hasBacklight;
-            this._kbdSlider.actor.visible = hasBacklight;
-            this._effectRow.actor.visible = hasBacklight;
-            if (!hasBacklight)
-                this._effectSpeedSlider.actor.hide();
-
-            this._refresh();
-        })().catch(Lang.bind(this, function (e) {
-            global.logError(UUID + ': capability probe failed: ' + e);
-        }));
-    }
-
     // ---- actions ------------------------------------------------------------
 
-    _setFanMode(mode) {
-        (async () => {
-            let reply = await this._send('SET_FAN_MODE ' + mode);
-            if (reply.indexOf('ERROR') === 0) {
-                Main.notify('Victus Control', 'Could not set fan mode: ' + reply);
-                return;
-            }
-            this._fanMode = mode;
-            this._updateFanControls();
-            this._refresh();
-        })().catch(Lang.bind(this, function (e) {
-            this._reportFailure(e);
-        }));
+    // Sends one change. Resolves to true, or to false after saying what failed.
+    async _change(command, what, report) {
+        let reply;
+        try {
+            reply = await this._backend.send(command);
+        } catch (e) {
+            if (!this._destroyed)
+                this._showProblem(e);
+            return false;
+        }
+        if (!isError(reply))
+            return true;
+        global.logError(UUID + ': ' + command + ': ' + reply);
+        if (!this._destroyed) {
+            let text = what + ' (' + detailOf(reply) + ').';
+            report(text);
+            if (!this._menuOpen)
+                Main.notify('Victus Control', text);
+        }
+        return false;
     }
 
-    _setFanSpeed(value) {
-        if (this._fanSupport !== 'SUPPORTED')
+    async _setFanMode(mode) {
+        let change = ++this._changes;
+        let before = this._fanMode;
+        this._stopFan2();
+        this._fanSlider.cancel();
+
+        // Shown at once and put back if it fails.
+        this._fanMode = mode;
+        this._fanModes.select(mode);
+        this._setFanNote('', 'Switching to ' + modeOf(mode).label + '…');
+        this._showParts();
+
+        let done = await this._change('SET_FAN_MODE ' + mode, 'Could not switch to ' + modeOf(mode).label,
+            text => {
+                if (change === this._changes)
+                    this._fanMode = before;
+                this._fanModes.select(this._fanMode);
+                this._setFanNote(text + (modeOf(before) ? ' The fans are still on ' + modeOf(before).label + '.' : ''));
+            });
+        if (this._destroyed || change !== this._changes)
+            return;
+        if (done) {
+            this._setFanNote('');
+            // Manual has no speed of its own: carry on from the current one.
+            if (mode === 'MANUAL') {
+                this._fanSlider.set(this._stepFor(this._fan1 || MIN_RPM));
+                this._setFanSpeed(this._fanSlider.step);
+            }
+        }
+        this._showSummary();
+        this._showParts();
+    }
+
+    _rpm(fan, step) {
+        return Math.round(MIN_RPM + (this._fanMaxRpm[fan] - MIN_RPM) * step / (RPM_STEPS - 1));
+    }
+
+    _stepFor(rpm) {
+        return Math.round((rpm - MIN_RPM) / (this._fanMaxRpm[0] - MIN_RPM) * (RPM_STEPS - 1));
+    }
+
+    // Fan 1 now, fan 2 after the gap. Sending both at once would make the
+    // backend hold every other command back for those ten seconds.
+    async _setFanSpeed(step) {
+        let change = ++this._changes;
+        this._stopFan2();
+        let failed = text => this._setFanNote(text + ' Move the slider to try again.');
+
+        this._setFanNote('', 'Setting fan 1…');
+        let done = await this._change('SET_FAN_SPEED 1 ' + this._rpm(0, step), 'Could not set fan 1', failed);
+        if (!done || this._destroyed || change !== this._changes)
             return;
 
-        let step = clamp(Math.round(value * RPM_STEPS), 1, RPM_STEPS);
-        (async () => {
-            for (let fan = 1; fan <= 2; fan++) {
-                let max = this._fanMaxRpm[fan - 1];
-                let rpm = Math.round(MIN_RPM + ((max - MIN_RPM) * step) / RPM_STEPS);
-                let reply = await this._send('SET_FAN_SPEED ' + fan + ' ' + rpm);
-                if (reply.indexOf('ERROR') === 0) {
-                    Main.notify('Victus Control', 'Fan ' + fan + ': ' + reply);
-                    return;
-                }
-            }
-        })().catch(Lang.bind(this, function (e) {
-            this._reportFailure(e);
-        }));
+        this._setFanNote('', 'Fan 1 is set. Fan 2 follows in ' + FAN_GAP_SECONDS + ' seconds.');
+        this._fan2Command = 'SET_FAN_SPEED 2 ' + this._rpm(1, step);
+        this._fan2Timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, FAN_GAP_SECONDS, () => {
+            this._fan2Timer = 0;
+            this._change(this._fan2Command, 'Could not set fan 2', failed).then(ok => {
+                if (ok && !this._destroyed && change === this._changes)
+                    this._setFanNote('');
+            });
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
-    _setKeyboardBrightness(value) {
-        (async () => {
-            await this._send('SET_KBD_BRIGHTNESS ' + clamp(value, 0, 255));
-            this._refresh();
-        })().catch(Lang.bind(this, function (e) {
-            this._reportFailure(e);
-        }));
+    _stopFan2() {
+        if (this._fan2Timer)
+            GLib.source_remove(this._fan2Timer);
+        this._fan2Timer = 0;
     }
 
-    _setEffect(name) {
-        (async () => {
-            let reply = await this._send('SET_KBD_EFFECT ' + name + ' ' + this._effectSpeed);
-            if (reply.indexOf('ERROR') === 0) {
-                Main.notify('Victus Control', 'Could not set effect: ' + reply);
-                return;
-            }
-            this._effect = name;
-            this._updateEffectControls();
-        })().catch(Lang.bind(this, function (e) {
-            this._reportFailure(e);
-        }));
+    _setBrightness(value) {
+        this._changes++;
+        this._kbdSwitch.setToggleState(value > 0);
+        this._kbdSlider.set(value);
+        this._keyboardChange('SET_KBD_BRIGHTNESS ' + value, 'Could not change the light');
+    }
+
+    _setEffect(effect) {
+        this._changes++;
+        this._effect = effect;
+        this._effects.select(effect);
+        this._showParts();
+        this._keyboardChange('SET_KBD_EFFECT ' + effect + ' ' + (this._speedSlider.step + 1), 'Could not change the style');
     }
 
     _setEffectSpeed(speed) {
-        this._effectSpeed = speed;
-        if (this._effect === 'STATIC')
-            return;
-
-        (async () => {
-            await this._send('SET_KBD_EFFECT ' + this._effect + ' ' + speed);
-        })().catch(Lang.bind(this, function (e) {
-            this._reportFailure(e);
-        }));
+        this._changes++;
+        this._keyboardChange('SET_KBD_EFFECT ' + this._effect + ' ' + speed, 'Could not change the speed');
     }
 
-    _reportFailure(e) {
-        global.logError(UUID + ': ' + e);
-        this._statusItem.label.text = 'victus-backend is not running';
-        this._statusItem.actor.show();
-        ['cpu', 'gpu', 'fan1', 'fan2'].forEach(Lang.bind(this, function (key) {
-            this._stats.set(key, '--');
-        }));
-        this.set_applet_label('');
-        this.set_applet_tooltip('Victus Control - backend not running');
+    async _keyboardChange(command, what) {
+        this._setKbdNote('');
+        // After a failure the next reading puts the controls back.
+        if (!await this._change(command, what, text => this._setKbdNote(text)) && !this._destroyed)
+            this._refresh();
     }
 
     // ---- refresh ------------------------------------------------------------
 
-    _updateFanControls() {
-        this._fanModeRow.setSelected(this._fanMode);
+    // Asks the backend what this board can do, so that the menu never offers
+    // something that comes back as an error.
+    async _probe() {
+        this._needsProbe = false;
+        let support = await this._backend.send('GET_FAN_TARGET_SUPPORT');
+        // Older backends do not know this command; assume supported and let the
+        // set call report the failure instead.
+        this._fanSupport = ['UNSUPPORTED', 'DISABLED'].indexOf(support) >= 0 ? support : 'SUPPORTED';
 
-        // The speed slider only means anything in MANUAL, and only where the
-        // firmware honours targets at all.
-        if (this._fanSupport === 'SUPPORTED' && this._fanMode === 'MANUAL')
-            this._fanSpeedSlider.actor.show();
-        else
-            this._fanSpeedSlider.actor.hide();
-    }
+        let keyboard = await this._backend.send('GET_KEYBOARD_TYPE');
+        this._keyboard = isError(keyboard) ? 'SINGLE_ZONE' : keyboard;
+        this._hasColours = this._keyboard !== 'NONE' && !isError(await this._backend.send('GET_KEYBOARD_COLOR'));
 
-    _updateEffectControls() {
-        this._effectRow.setSelected(this._effect);
-
-        if (this._effect === 'STATIC' || this._keyboardZones === 'NONE')
-            this._effectSpeedSlider.actor.hide();
-        else
-            this._effectSpeedSlider.actor.show();
-    }
-
-    _refresh() {
-        if (this._needsProbe) {
-            this._needsProbe = false;
-            this._probeCapabilities();
-            return;
+        for (let fan = 0; fan < 2; fan++) {
+            let max = parseInt(await this._backend.send('GET_FAN_MAX_SPEED ' + (fan + 1)), 10);
+            this._fanMaxRpm[fan] = max > MIN_RPM ? max : DEFAULT_FAN_MAX_RPM[fan];
         }
+    }
 
-        (async () => {
-            let mode = (await this._send('GET_FAN_MODE')).trim();
-            if (mode.indexOf('ERROR') === -1)
-                this._fanMode = mode;
+    async _refresh() {
+        // A slow backend must not pile up questions.
+        if (this._refreshing || this._destroyed)
+            return;
+        this._refreshing = true;
+        try {
+            await this._read();
+        } catch (e) {
+            if (!this._destroyed)
+                this._showProblem(e);
+        }
+        this._refreshing = false;
+    }
 
-            let fan1 = parseInt(await this._send('GET_FAN_SPEED 1'), 10);
-            let cpu = parseInt(await this._send('GET_CPU_TEMP'), 10);
+    async _read() {
+        let changes = this._changes;
+        let ask = command => this._backend.send(command);
+        let number = async command => parseInt(await ask(command), 10);
 
-            let fan2 = NaN, gpu = NaN, brightness = NaN, effect = null;
-            if (this._menuOpen) {
-                fan2 = parseInt(await this._send('GET_FAN_SPEED 2'), 10);
-                gpu = parseInt(await this._send('GET_GPU_TEMP'), 10);
-                brightness = parseInt(await this._send('GET_KBD_BRIGHTNESS'), 10);
-                effect = (await this._send('GET_KBD_EFFECT')).trim();
+        let mode = await ask('GET_FAN_MODE');
+        if (this._needsProbe)
+            await this._probe();
+        let fan1 = await number('GET_FAN_SPEED 1');
+        let cpu = await number('GET_CPU_TEMP');
+        if (this._destroyed)
+            return;
+
+        // CPU temperature and fan 1 are read even while the menu is shut, so
+        // their history has no gaps.
+        if (!isNaN(cpu))
+            this._tempHistory.push(cpu);
+        if (!isNaN(fan1))
+            this._fanHistory.push(fan1);
+        this._fan1 = fan1;
+        this._cpu = cpu;
+        if (changes === this._changes)
+            this._fanMode = isError(mode) ? '' : mode;
+        this._showPanel();
+
+        if (!this._menuOpen)
+            return;
+
+        let gpu = await ask('GET_GPU_TEMP');
+        let fan2 = await number('GET_FAN_SPEED 2');
+        let target = this._fanMode === 'MANUAL' ? await number('GET_MANUAL_FAN_TARGET') : NaN;
+        let brightness = await number('GET_KBD_BRIGHTNESS');
+        let [effect, speed] = (await ask('GET_KBD_EFFECT')).split(' ');
+        if (this._destroyed)
+            return;
+
+        this._gpu = parseInt(gpu, 10);
+        this._gpuAsleep = gpu === 'IDLE';
+        this._fan2 = fan2;
+        this._connected = true;
+
+        // What the user changed in the meantime is newer than these answers.
+        if (changes === this._changes) {
+            this._fanModes.select(this._fanMode);
+            if (!this._fan2Timer && !this._fanNote.has_style_class_name('victus-error'))
+                this._setFanNote('');
+            if (!isNaN(target))
+                this._fanSlider.set(this._stepFor(target));
+            if (!isNaN(brightness) && !this._kbdSlider.moving) {
+                this._kbdSlider.set(brightness);
+                this._kbdSwitch.setToggleState(brightness > 0);
             }
+            let silent = isNaN(brightness) && effect === 'ERROR:';
+            if (silent)
+                this._setKbdNote('The keyboard light does not answer.');
+            else if (this._kbdSilent)
+                this._setKbdNote('');
+            this._kbdSilent = silent;
+            if (effect !== 'ERROR:') {
+                this._effect = effect;
+                this._effects.select(effect);
+                if (parseInt(speed, 10) > 0)
+                    this._speedSlider.set(parseInt(speed, 10) - 1);
+            }
+        }
+        this._showSummary();
+        this._showParts();
+    }
 
-            // Feed the sparklines from the readings this refresh already
-            // fetched: CPU temperature and fan 1 are polled even while the menu
-            // is shut, so their traces stay gapless.
-            if (!isNaN(cpu))
-                this._tempGraph.push(cpu);
-            if (!isNaN(fan1))
-                this._fanGraph.push(fan1);
+    _showPanel() {
+        if (this.panelDisplay === 'cpu-temp' && !isNaN(this._cpu))
+            this.set_applet_label(this._cpu + '°C');
+        else if (this.panelDisplay === 'fan-rpm' && !isNaN(this._fan1))
+            this.set_applet_label(String(this._fan1));
+        else
+            this.set_applet_label('');
 
-            // Panel
-            if (this.panelDisplay === 'cpu-temp' && !isNaN(cpu))
-                this.set_applet_label(cpu + '°C');
-            else if (this.panelDisplay === 'fan-rpm' && !isNaN(fan1))
-                this.set_applet_label(fan1 + '');
+        let lines = ['Victus Control'];
+        let mode = modeOf(this._fanMode);
+        if (mode)
+            lines.push(mode.does + (isNaN(this._fan1) ? '' : ', ' + this._fan1 + ' RPM'));
+        if (!isNaN(this._cpu))
+            lines.push('CPU ' + this._cpu + '°C');
+        this.set_applet_tooltip(lines.join('\n'));
+    }
+
+    _showSummary() {
+        let words = { '': 'Cool', warn: 'Warm', hot: 'Hot' };
+        let judge = celsius => celsius >= HOT ? 'hot' : celsius >= WARM ? 'warn' : '';
+
+        let tile = (key, value, note, level) => {
+            let parts = this._tiles[key];
+            parts.value.text = value;
+            parts.note.text = note;
+            setLevel(parts.tile, level || '');
+        };
+        let temperature = (key, celsius, missing) => {
+            if (isNaN(celsius))
+                tile(key, '–', missing);
             else
-                this.set_applet_label('');
+                tile(key, celsius + '°C', words[judge(celsius)], judge(celsius));
+        };
+        let fan = (key, rpm, max) => {
+            if (isNaN(rpm))
+                tile(key, '–', 'No reading');
+            else
+                tile(key, String(rpm), rpm === 0 ? 'Stopped' : 'RPM, ' + Math.min(100, Math.round(rpm * 100 / max)) + '%');
+        };
+        temperature('cpu', this._cpu, 'No reading');
+        temperature('gpu', this._gpu, this._gpuAsleep ? 'Asleep' : 'No reading');
+        fan('fan1', this._fan1, this._fanMaxRpm[0]);
+        fan('fan2', this._fan2, this._fanMaxRpm[1]);
 
-            this.set_applet_tooltip('Victus Control\n' +
-                'Fans: ' + (FAN_MODE_LABELS[this._fanMode] || this._fanMode) +
-                (isNaN(fan1) ? '' : '  ·  ' + fan1 + ' RPM') +
-                (isNaN(cpu) ? '' : '\nCPU: ' + cpu + '°C'));
+        let known = [this._cpu, this._gpu].filter(value => !isNaN(value));
+        let mode = modeOf(this._fanMode);
+        let detail = mode ? mode.does + '.' : '';
+        this._helpMode = '';
 
-            // Menu contents are only worth updating while it is on screen.
-            if (this._menuOpen) {
-                this._statusItem.actor.hide();
-                this._stats.set('cpu', isNaN(cpu) ? '--' : cpu + '°', cpu);
-                // No number from the dGPU means it is asleep, which is worth
-                // saying rather than showing a blank.
-                this._stats.set('gpu', isNaN(gpu) ? 'idle' : gpu + '°', gpu);
-                this._stats.set('fan1', isNaN(fan1) ? '--' : String(fan1));
-                this._stats.set('fan2', isNaN(fan2) ? '--' : String(fan2));
+        if (known.length === 0) {
+            this._level = '';
+            this._title.text = 'Temperature not available';
+            if (isNaN(this._fan1) && isNaN(this._fan2))
+                detail = "The service runs but cannot read this laptop's sensors. The hp-wmi driver may not be loaded.";
+        } else {
+            let hottest = Math.max.apply(null, known);
+            let level = judge(hottest);
+            // Three degrees of slack, so the verdict does not flicker at a limit.
+            if (level !== this._level && hottest < (this._level === 'hot' ? HOT : WARM) && judge(hottest + 3) === this._level)
+                level = this._level;
+            this._level = level;
+            this._title.text = words[level] + ': ' + hottest + '°C';
 
-                if (!isNaN(brightness)) {
-                    this._kbdSlider.setValueSilently(brightness / 255);
-                    this._kbdSwitch.setToggleState(brightness > 0);
-                }
-
-                if (effect && effect.indexOf('ERROR') === -1) {
-                    let parts = effect.split(' ');
-                    this._effect = parts[0];
-                    let speed = parseInt(parts[1], 10);
-                    if (!isNaN(speed)) {
-                        this._effectSpeed = speed;
-                        this._effectSpeedSlider.setValueSilently((speed - 1) / 99);
-                    }
-                    this._updateEffectControls();
-                }
-
-                this._updateFanControls();
+            if (level === 'hot' && this._fanMode === 'MAX') {
+                detail += ' Closing demanding programs and keeping the vents clear helps.';
+            } else if (level === 'hot' && this._fanMode) {
+                if (this._fanMode === 'MANUAL' && this._fan1 < 0.6 * this._fanMaxRpm[0])
+                    detail += ' That is slow for this heat.';
+                if (this._fanSupport === 'SUPPORTED' && this._fanMode !== 'BETTER_AUTO')
+                    this._helpMode = 'BETTER_AUTO';
+                else if (this._fanSupport !== 'DISABLED')
+                    this._helpMode = 'MAX';
             }
-        })().catch(Lang.bind(this, function (e) {
-            this._reportFailure(e);
-        }));
+        }
+        setText(this._detail, detail);
+        setLevel(this._badge, this._level);
+        this._heroIcon.icon_name = known.length === 0 || this._level === 'hot' ? 'dialog-warning-symbolic'
+            : this._level === 'warn' ? 'weather-clear-symbolic' : 'object-select-symbolic';
+        if (this._helpMode) {
+            this._helpButton.textLabel.text = 'Switch to ' + modeOf(this._helpMode).label;
+            this._helpButton.accessible_name = this._helpButton.textLabel.text;
+        }
+    }
+
+    _showProblem(error) {
+        let { title, text, command } = explain(error);
+        if (this._connected !== false || this._title.text !== title)
+            global.logError(UUID + ': ' + error);
+        this._connected = false;
+        this._needsProbe = true;
+        this._helpMode = '';
+        this._stopFan2();
+
+        this._title.text = title;
+        setText(this._detail, text);
+        this._command.text = command || '';
+        this._heroIcon.icon_name = 'dialog-warning-symbolic';
+        this._level = '';
+        setLevel(this._badge, 'warn');
+        this._showParts();
+
+        this.set_applet_label('');
+        this.set_applet_tooltip('Victus Control\n' + title);
     }
 
     // Poll quickly only while the menu is visible; the panel number does not
     // need a fast refresh and polling costs CPU on a laptop that already runs hot.
     _reschedule() {
-        if (this._pollSource) {
+        if (this._pollSource)
             GLib.source_remove(this._pollSource);
-            this._pollSource = 0;
-        }
+        this._pollSource = 0;
         if (this._destroyed)
             return;
 
         let seconds = this._menuOpen ? ACTIVE_POLL_SECONDS : (this.idlePollSeconds || 10);
-        this._pollSource = GLib.timeout_add_seconds(GLib.PRIORITY_LOW, seconds, Lang.bind(this, function () {
+        this._pollSource = GLib.timeout_add_seconds(GLib.PRIORITY_LOW, seconds, () => {
             this._refresh();
             return GLib.SOURCE_CONTINUE;
-        }));
+        });
     }
 
     on_applet_removed_from_panel() {
         this._destroyed = true;
-        if (this._pollSource) {
-            GLib.source_remove(this._pollSource);
-            this._pollSource = 0;
-        }
-        this._resetConnection();
+        this._reschedule();
+        // Removed between the two fans: the backend keeps the gap itself.
+        if (this._fan2Timer)
+            this._backend.send(this._fan2Command).catch(() => {});
+        this._stopFan2();
+        [this._fanSlider, this._kbdSlider, this._speedSlider].forEach(slider => slider.cancel());
+        if (this._copiedTimer)
+            GLib.source_remove(this._copiedTimer);
+        this._copiedTimer = 0;
+        this._backend.close();
         if (this.settings)
             this.settings.finalize();
     }
