@@ -7,7 +7,6 @@
 #include <unistd.h>
 #include <iostream>
 #include <cstring>
-#include <sstream>
 #include <vector>
 #include <cerrno>
 
@@ -174,36 +173,17 @@ void VictusSocketClient::work(std::weak_ptr<bool> still_alive)
   }
 }
 
-// Sends one command. A backend from before the two-fan commands refuses them
-// without doing anything, and then gets the single steps instead. They follow
-// each other at once: that backend keeps the gap itself, and drops fan 2 when
-// the mode changes meanwhile. It answers nothing else for those ten seconds.
-// After a lost connection the rest is dropped: a restarted backend may be in
-// another mode by then.
 std::string VictusSocketClient::deliver(const std::string &line)
 {
   std::string reply = send_command(line);
-
-  std::istringstream words(line);
-  std::string command, mode, fan1_rpm, fan2_rpm;
-  words >> command;
-  if (command == "SET_FAN_MODE")
-    words >> mode;
-  else if (command != "SET_FAN_SPEEDS")
-    return reply;
-  words >> fan1_rpm >> fan2_rpm;
-  if (fan2_rpm.empty() || (reply != "ERROR: Unknown command" &&
-                           reply.rfind("ERROR: Invalid fan mode", 0) != 0))
-    return reply;
-
-  reply = mode.empty() ? "OK" : send_command("SET_FAN_MODE " + mode);
-  if (reply == "OK")
-    reply = send_command("SET_FAN_SPEED 1 " + fan1_rpm, false);
-  if (reply != "OK")
-    return reply;
-  // Finish the accepted legacy pair before attempting a replacement.
-  // A queued replacement may fail, leaving fan 2 without its target.
-  return send_command("SET_FAN_SPEED 2 " + fan2_rpm, false);
+  const bool paired = line.rfind("SET_FAN_SPEEDS ", 0) == 0 ||
+                      line.rfind("SET_FAN_MODE MANUAL ", 0) == 0;
+  // Splitting a pair loses its session if another client changes modes
+  // between commands, even when the connection stays open.
+  if (paired && (reply == "ERROR: Unknown command" ||
+                 reply.rfind("ERROR: Invalid fan mode", 0) == 0))
+    return "ERROR: Update the background service to use Manual fan control";
+  return reply;
 }
 
 bool VictusSocketClient::connect_to_server()
@@ -253,7 +233,7 @@ void VictusSocketClient::close_socket()
   }
 }
 
-std::string VictusSocketClient::send_command(const std::string &command, bool may_reconnect)
+std::string VictusSocketClient::send_command(const std::string &command)
 {
   const uint32_t len = static_cast<uint32_t>(command.length());
 
@@ -262,7 +242,7 @@ std::string VictusSocketClient::send_command(const std::string &command, bool ma
   // new connection is safe.
   bool sent = false;
   for (int attempt = 0; attempt < 2 && !sent; attempt++) {
-    if ((!may_reconnect && sockfd == -1) || !connect_to_server())
+    if (!connect_to_server())
       return "ERROR: No server connection";
     sent = send_u32_le(sockfd, len) && send_all(sockfd, command.c_str(), len);
     if (!sent)

@@ -175,7 +175,8 @@ GtkWidget *make_header(const char *icon_name, const char *title)
 bool parse_number(const std::string &text, double *out)
 {
     const char *end = text.data() + text.size();
-    return std::from_chars(text.data(), end, *out).ec == std::errc{};
+    const auto result = std::from_chars(text.data(), end, *out);
+    return result.ec == std::errc{} && result.ptr == end && std::isfinite(*out);
 }
 
 } // namespace
@@ -513,12 +514,19 @@ void VictusFanControl::choose_mode(const std::string &mode)
     std::string arguments = mode;
     int level = 1;
     if (mode == "MANUAL") {
-        // Start from the speed the fans have now, not from the lowest:
-        // switching to Manual should not cool the laptop any less. The speeds
-        // go along with the mode, so there is no Manual without them.
-        if (fans[0].valid)
-            set_slider(static_cast<int>(fans[0].reading));
-        level = slider_level();
+        // Round up to a step that covers both observed speeds. Use the
+        // highest step when either fan's speed is unknown.
+        int start = RPM_STEPS;
+        if (fans[0].valid && fans[1].valid) {
+            start = 1;
+            while (start < RPM_STEPS &&
+                   (rpm_for_level(start, FAN1_MAX_RPM) < fans[0].reading ||
+                    rpm_for_level(start, FAN2_MAX_RPM) < fans[1].reading)) {
+                ++start;
+            }
+        }
+        set_slider(rpm_for_level(start, FAN1_MAX_RPM));
+        level = start;
         arguments += " " + speeds_for(level);
     }
 

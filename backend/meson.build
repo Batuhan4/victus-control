@@ -46,7 +46,8 @@ backend_fan_pair_test = executable(
 foreach scenario : ['client-gone', 'mode-cycle', 'newer-pair', 'newer-fan1', 'newer-fan2',
                     'manual-again', 'failed-mode', 'failed-pair', 'failed-after-cycle',
                     'failed-newer-fan2', 'rejected-fan1', 'rejected-fan2', 'rejected-later', 'invalid',
-                    'manual-again-during-update', 'legacy-fan1-during-update', 'manual-again-after-failure']
+                    'manual-again-during-update', 'legacy-fan1-during-update', 'manual-again-after-failure',
+                    'failed-exit-better-auto', 'rapid-pairs', 'shutdown-in-gap']
   test('backend-fan-pair-' + scenario, backend_fan_pair_test, args: [scenario], timeout: 60)
 endforeach
 

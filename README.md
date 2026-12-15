@@ -391,7 +391,9 @@ sudo meson install -C build
 | `SET_FAN_SPEEDS <rpm1> <rpm2>` | the same while Manual is already active |
 | `GET_FAN_SPEEDS_RESULT` | how the latest of these went: `PENDING`, `OK`, `CANCELLED` (something newer took over) or `ERROR: …` |
 
-A mode change or a newer accepted speed for the same fan cancels a fan 2 target that is still waiting; a newer command that fails does not. `SET_FAN_MODE <mode>` and `SET_FAN_SPEED <fan> <rpm>` work as before. Backends without these commands answer `ERROR: Unknown command` or `ERROR: Invalid fan mode…` and change nothing.
+A mode change or a newer accepted speed for the same fan cancels a fan 2 target that is still waiting. A failed replacement leaves the accepted target in place.
+
+Existing clients can still use `SET_FAN_MODE <mode>` and `SET_FAN_SPEED <fan> <rpm>`. The updated app and applet require a backend with two-fan commands for Manual control. An older backend can still provide telemetry and switch to the other fan modes. Update it before applying Manual targets from the new controls.
 
 `GET_KBD_EFFECT_COLOR` returns the undimmed colour (`R G B`) while Breathe is running.
 

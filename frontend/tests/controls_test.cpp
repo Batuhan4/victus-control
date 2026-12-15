@@ -150,6 +150,15 @@ void close_before_mode()
     expect(wait_for([] { return fans_are(5800, 6100); }), "Manual should get both speeds, not " + fans_now());
 }
 
+void enter_manual_with_second_fan_high()
+{
+    backend->with([](auto &s) { s.mode = "AUTO"; s.fans[0] = 2000; s.fans[1] = 6100; });
+    Cooling cooling;
+    cooling.card->choose_mode("MANUAL");
+    expect(wait_for([] { return fans_are(5800, 6100); }),
+           "entering Manual should account for fan 2's higher speed: " + fans_now());
+}
+
 void close_before_fan1()
 {
     Cooling cooling;
@@ -216,28 +225,24 @@ void older_backend()
     backend->with([](auto &s) { s.old = true; s.mode = "AUTO"; s.fans[0] = s.fans[1] = 5800; });
     Cooling cooling;
     cooling.card->choose_mode("MANUAL");
-    expect(wait_for([] { return fans_are(5800, 6100); }, 13000), "an older backend should get both speeds: " + fans_now());
-    run_for(2500);
-    expect(!gtk_widget_has_css_class(cooling.card->manual_note, "error-text"), "and no error should be shown");
-    cooling.move_to(1);
-    run_for(400);
-    cooling.close();
-    expect(wait_for([] { return fans_are(2000, 2000); }), "also when the window closes: " + fans_now());
+    expect(wait_for([&] { return cooling.card->pending_mode.empty(); }), "the Manual request should complete");
+    expect(fans_now() == "AUTO 5800 5800", "an older backend should remain in AUTO: " + fans_now());
+    expect(!backend->seen("SET_FAN_SPEED "), "the client must not split the paired request");
+    cooling.card->choose_mode("MAX");
+    expect(wait_for([&] { return cooling.card->current_mode == "MAX"; }), "MAX should still work");
 }
 
-void older_backend_failed_mode()
+void older_backend_manual_speed()
 {
     backend->with([](auto &s) { s.old = true; });
     Cooling cooling;
-    backend->hold("SET_FAN_SPEED 1");
     cooling.move_to(8);
-    expect(wait_for([] { return backend->seen("SET_FAN_SPEED 1"); }), "fan 1 should be accepted");
-    backend->with([](auto &s) { s.fails["SET_FAN_MODE MAX"] = "ERROR: Failed to write fan mode"; });
-    cooling.card->choose_mode("MAX");
-    backend->release();
-    expect(wait_for([] { return backend->seen("SET_FAN_MODE MAX"); }, 13000), "the replacement should be attempted");
-    expect(fans_are(5800, 6100), "a failed replacement must not drop the accepted legacy fan 2: " + fans_now());
-    expect(wait_for([&] { return cooling.card->current_mode == "MANUAL"; }), "the card should still show Manual");
+    expect(wait_for([&] { return gtk_widget_has_css_class(cooling.card->manual_note, "error-text"); }),
+           "the client should report that an update is needed");
+    expect(std::string(gtk_label_get_text(GTK_LABEL(cooling.card->manual_note))).find("Update the background service")
+               != std::string::npos, "the message should explain how to enable Manual targets");
+    expect(!backend->seen("SET_FAN_SPEED "), "the client must not split the paired request");
+    expect(fans_now() == "MANUAL 2000 2000", "existing manual targets should stay applied: " + fans_now());
 }
 
 void broken_reply(const std::string &bytes)
@@ -380,6 +385,7 @@ int main(int argc, char **argv)
         {"edit-before-reload", edit_before_reload},
         {"close-before-rest", close_before_rest},
         {"close-before-mode", close_before_mode},
+        {"enter-manual-with-second-fan-high", enter_manual_with_second_fan_high},
         {"close-before-fan1", close_before_fan1},
         {"close-in-gap", close_in_gap},
         {"mode-cycle", mode_cycle},
@@ -387,7 +393,7 @@ int main(int argc, char **argv)
         {"failed-speed", failed_speed},
         {"failed-fan2", failed_fan2},
         {"older-backend", older_backend},
-        {"older-backend-failed-mode", older_backend_failed_mode},
+        {"older-backend-manual-speed", older_backend_manual_speed},
         {"reply-truncated", [] { broken_reply(std::string("\2\0\0\0O", 5)); }},
         {"reply-oversized", [] { broken_reply(std::string("\0\0\1\0", 4)); }},
         {"reply-missing", [] { broken_reply(""); }},

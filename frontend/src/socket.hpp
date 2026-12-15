@@ -82,7 +82,7 @@ private:
 
   void work(std::weak_ptr<bool> still_alive);
   std::string deliver(const std::string &line);
-  std::string send_command(const std::string &command, bool may_reconnect = true);
+  std::string send_command(const std::string &command);
   bool connect_to_server();
   void close_socket();
 

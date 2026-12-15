@@ -31,8 +31,9 @@ frontend_controls_test = executable(
 xvfb_run = find_program('xvfb-run', required: false)
 
 foreach scenario : ['edit-during-support', 'edit-during-mode', 'edit-during-target', 'edit-before-reload',
-                    'close-before-rest', 'close-before-mode', 'close-before-fan1', 'close-in-gap',
-                    'mode-cycle', 'failed-mode', 'failed-speed', 'failed-fan2', 'older-backend', 'older-backend-failed-mode',
+                    'close-before-rest', 'close-before-mode', 'enter-manual-with-second-fan-high',
+                    'close-before-fan1', 'close-in-gap',
+                    'mode-cycle', 'failed-mode', 'failed-speed', 'failed-fan2', 'older-backend', 'older-backend-manual-speed',
                     'reply-truncated', 'reply-oversized', 'reply-missing',
                     'speed-then-off', 'close-before-speed',
                     'colours-single-animated', 'colours-single-solid',

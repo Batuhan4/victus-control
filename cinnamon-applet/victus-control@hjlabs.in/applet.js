@@ -175,40 +175,26 @@ class Backend {
         this._connection = null;
     }
 
-    /* A backend from before the two-fan commands refuses them without doing
-     * anything, and then gets the single steps instead. They follow each other
-     * at once: that backend keeps the gap itself, and drops fan 2 when the mode
-     * changes meanwhile. It answers nothing else for those ten seconds. After a
-     * lost connection the rest is dropped: a restarted backend may be in another
-     * mode by then. */
     async _deliver(command) {
         let reply = await this._exchange(command);
-        let both = /^(?:SET_FAN_SPEEDS|(SET_FAN_MODE MANUAL)) (\d+) (\d+)$/.exec(command);
-        if (!both || !isUnknown(reply))
-            return reply;
-
-        reply = both[1] ? await this._exchange(both[1]) : 'OK';
-        if (!isError(reply))
-            reply = await this._exchange('SET_FAN_SPEED 1 ' + both[2], true);
-        if (isError(reply))
-            return reply;
-        // Finish the accepted legacy pair before attempting a replacement.
-        // A queued replacement may fail, leaving fan 2 without its target.
-        return this._exchange('SET_FAN_SPEED 2 ' + both[3], true);
+        let paired = command.startsWith('SET_FAN_SPEEDS ') || command.startsWith('SET_FAN_MODE MANUAL ');
+        // A mode switch between separate commands could write the second
+        // target into another Manual session.
+        if (paired && isUnknown(reply))
+            return 'ERROR: Update the background service to use Manual fan control';
+        return reply;
     }
 
-    async _exchange(command, sameConnection) {
+    async _exchange(command) {
         let bytes = encode(command);
         let fresh = !this._connection;
-        if (fresh && sameConnection)
-            throw new Error('Connection lost');
         if (fresh)
             await this._connect();
         try {
             await this._write(bytes);
         } catch (e) {
             // The backend was restarted: nothing was delivered, so once more.
-            if (fresh || sameConnection)
+            if (fresh)
                 throw e;
             this._disconnect();
             await this._connect();
@@ -292,7 +278,7 @@ function explain(error) {
                 text: 'You were added to the victus group, but this session started before that.' };
         return { title: 'You do not have access yet',
             text: 'Only members of the victus group may control the fans. Run this in a terminal, then log out and back in:',
-            command: 'sudo usermod -aG ' + GROUP + ' ' + user };
+            command: 'sudo usermod -aG ' + GROUP + ' -- ' + GLib.shell_quote(user) };
     }
     if (error.matches && error.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.TIMED_OUT))
         return { title: 'The service does not answer',
@@ -882,11 +868,18 @@ class VictusApplet extends Applet.TextIconApplet {
         this._showParts();
 
         let command = 'SET_FAN_MODE ' + mode;
-        // Manual has no speed of its own: carry on from the current one. The
-        // speeds go along with the mode, so there is no Manual without them.
         if (mode === 'MANUAL') {
-            this._fanSlider.set(this._stepFor(this._fan1 || MIN_RPM));
-            command += ' ' + this._speeds(this._fanSlider.step);
+            // Use the lowest step that covers both observed speeds. If a
+            // reading is missing, start at the highest step.
+            let step = RPM_STEPS - 1;
+            if (Number.isFinite(this._fan1) && Number.isFinite(this._fan2)) {
+                step = 0;
+                while (step < RPM_STEPS - 1 &&
+                       (this._rpm(0, step) < this._fan1 || this._rpm(1, step) < this._fan2))
+                    step++;
+            }
+            this._fanSlider.set(step);
+            command += ' ' + this._speeds(step);
         }
 
         let problem = '';

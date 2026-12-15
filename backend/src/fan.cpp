@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cctype>
+#include <condition_variable>
 #include <cstring>
 #include <dirent.h>
 #include <exception>
@@ -16,9 +17,11 @@
 #include <mutex>
 #include <optional>
 #include <sstream>
+#include <system_error>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <sys/stat.h>
@@ -45,6 +48,14 @@ static int fan_pair_waiting_generation = 0;
 // Keep the last complete saved profile even if a paired update fails after
 // fan 1. A new fan-2 target (or leaving MANUAL) resolves the partial update.
 static bool fan_pair_profile_pending = false; // guarded by fan_state_mutex
+struct FanPairTarget {
+    std::string speed;
+    int generation;
+    int request;
+};
+static std::optional<FanPairTarget> next_fan_pair_target; // guarded by fan_state_mutex
+static std::condition_variable_any fan_pair_ready;
+static std::atomic<bool> fan_controller_stopping(false);
 static std::mutex mode_change_mutex;
 static std::string requested_mode = "AUTO";
 static std::atomic<bool> fan_mode_requires_root(false);
@@ -95,10 +106,12 @@ static constexpr const char *kFanSpeedHelperPath = "/usr/bin/set-fan-speed.sh";
 static std::array<std::once_flag, 2> fan_max_once;
 static std::array<int, 2> fan_max_cache = kBetterAutoMaxFallback;
 static std::mutex fan_apply_mutex;
+static std::condition_variable fan_apply_changed;
 static std::array<std::chrono::steady_clock::time_point, 2> fan_last_apply = {
     std::chrono::steady_clock::time_point::min(),
     std::chrono::steady_clock::time_point::min()
 };
+static std::jthread fan_pair_worker;
 
 bool fan_control_disabled_by(const char *value)
 {
@@ -1049,6 +1062,10 @@ static void better_auto_worker()
         bool need_mode_refresh = (better_auto_last_manual_assert == std::chrono::steady_clock::time_point::min()) ||
                                  (now - better_auto_last_manual_assert >= std::chrono::seconds(80));
         if (need_mode_refresh) {
+            std::lock_guard<std::mutex> lock(fan_apply_mutex);
+            if (!better_auto_running.load(std::memory_order_acquire)) {
+                break;
+            }
             auto refresh_result = write_hw_fan_mode("MANUAL");
             if (refresh_result != "OK") {
                 std::cerr << "better-auto: failed to keep manual mode active: " << refresh_result << std::endl;
@@ -1282,11 +1299,19 @@ static std::string apply_fan_mode(const std::string &mode, bool persist, int *ge
         return "ERROR: Invalid fan mode: " + mode;
     }
     std::lock_guard<std::mutex> change_lock(mode_change_mutex);
-    stop_better_auto();
-    std::lock_guard<std::mutex> apply_lock(fan_apply_mutex);
+    std::unique_lock<std::mutex> apply_lock(fan_apply_mutex);
+    if (fan_controller_stopping) {
+        return "ERROR: Fan controller is stopping";
+    }
 
-    auto result = mode == "BETTER_AUTO" ? start_better_auto() : write_hw_fan_mode(mode);
+    const bool start_loop = mode == "BETTER_AUTO" && !better_auto_running.load(std::memory_order_acquire);
+    auto result = start_loop ? start_better_auto() : write_hw_fan_mode(mode);
     if (result == "OK") {
+        // Retire the old loop only when the replacement was written. The
+        // worker checks this flag under the same lock before touching hwmon.
+        if (mode != "BETTER_AUTO") {
+            better_auto_running.store(false, std::memory_order_release);
+        }
         bool still_manual = false;
         {
             std::lock_guard<std::mutex> lock(fan_state_mutex);
@@ -1309,6 +1334,11 @@ static std::string apply_fan_mode(const std::string &mode, bool persist, int *ge
         }
         if (generation != nullptr) {
             *generation = fan_thread_generation;
+        }
+        fan_apply_changed.notify_all();
+        if (mode != "BETTER_AUTO") {
+            apply_lock.unlock();
+            stop_better_auto();
         }
     }
     return result;
@@ -1365,19 +1395,55 @@ static std::string fan_pair_failed(int request, std::string result, int generati
     return result;
 }
 
+static void finish_fan_pairs(std::stop_token stop)
+{
+    while (!stop.stop_requested()) {
+        std::unique_lock<std::mutex> lock(fan_state_mutex);
+        if (!fan_pair_ready.wait(lock, stop, [] { return next_fan_pair_target.has_value(); }) ||
+            stop.stop_requested()) {
+            return;
+        }
+        auto target = std::exchange(next_fan_pair_target, std::nullopt);
+        lock.unlock();
+
+        auto result = apply_fan_speed("2", target->speed, FanSpeedSource::ClientPair,
+                                      target->generation, target->request);
+        {
+            std::lock_guard<std::mutex> state_lock(fan_state_mutex);
+            if (fan_pair_waiting == target->request) {
+                fan_pair_waiting = 0;
+            }
+        }
+        if (result == "OK") {
+            finish_fan_pair(target->request, result);
+        } else if (result == kManualEndedError || result == kTargetReplacedError) {
+            finish_fan_pair(target->request, "CANCELLED");
+        } else {
+            fan_pair_failed(target->request, result, target->generation);
+        }
+    }
+}
+
 static std::string start_fan_pair(const std::string &fan1_speed, const std::string &fan2_speed,
                                   int generation)
 {
     int request = 0;
-    {
+    try {
         std::lock_guard<std::mutex> lock(fan_state_mutex);
         // A mode switch can occur between applying MANUAL and starting its
         // pair. An obsolete submission must not become the latest result.
-        if (requested_mode != "MANUAL" || generation != fan_thread_generation)
+        if (fan_controller_stopping || requested_mode != "MANUAL" || generation != fan_thread_generation)
             return kManualEndedError;
+        if (!fan_pair_worker.joinable()) {
+            fan_pair_worker = std::jthread(finish_fan_pairs);
+        }
         request = ++fan_request_count;
         fan_pair_request = request;
         fan_pair_result = "PENDING";
+    } catch (const std::system_error &error) {
+        std::cerr << "Could not start fan controller worker: " << error.what() << std::endl;
+        leave_incomplete_manual(generation);
+        return "ERROR: Unable to start fan controller worker";
     }
 
     auto result = apply_fan_speed("1", fan1_speed, FanSpeedSource::ClientPair, generation, request);
@@ -1390,24 +1456,16 @@ static std::string start_fan_pair(const std::string &fan1_speed, const std::stri
         return fan_pair_failed(request, result, generation);
     }
 
-    // Fan 2 was reserved under fan_apply_mutex when fan 1 was accepted,
-    // before another client could replace it or trigger failure recovery.
-    std::thread([=]() {
-        auto result = apply_fan_speed("2", fan2_speed, FanSpeedSource::ClientPair, generation, request);
-        {
-            std::lock_guard<std::mutex> lock(fan_state_mutex);
-            if (fan_pair_waiting == request) {
-                fan_pair_waiting = 0;
-            }
+    // Fan 2 was reserved under the apply lock when fan 1 was accepted.
+    {
+        std::lock_guard<std::mutex> lock(fan_state_mutex);
+        if (fan_pair_waiting == request && generation == fan_thread_generation) {
+            next_fan_pair_target = FanPairTarget{fan2_speed, generation, request};
+            fan_pair_ready.notify_one();
+        } else if (fan_pair_request == request) {
+            fan_pair_result = "CANCELLED";
         }
-        if (result == "OK") {
-            finish_fan_pair(request, result);
-        } else if (result == kManualEndedError || result == kTargetReplacedError) {
-            finish_fan_pair(request, "CANCELLED");
-        } else {
-            fan_pair_failed(request, result, generation);
-        }
-    }).detach();
+    }
     return "OK";
 }
 
@@ -1472,16 +1530,8 @@ static void finish_manual_restore(int fan2_rpm, int generation)
         return;
     }
 
-    std::lock_guard<std::mutex> change_lock(mode_change_mutex);
-    {
-        std::lock_guard<std::mutex> lock(fan_state_mutex);
-        if (fan_thread_generation != generation || requested_mode != "MANUAL" ||
-            last_fan2_speed) {
-            return;
-        }
-    }
     std::cerr << "Could not restore saved MANUAL fan 2 target: " << result << std::endl;
-    fall_back_to_firmware();
+    leave_incomplete_manual(generation);
 }
 
 bool restore_saved_fan_mode()
@@ -1552,19 +1602,19 @@ std::string get_fan_target_support()
 
 std::string restore_firmware_fan_control()
 {
-    // Retire any MANUAL/MAX watchdog thread and the Better Auto loop first, so
-    // nothing re-asserts a mode behind the firmware's back.
-    fan_thread_generation++;
+    // Called at startup or during Manual recovery under the apply lock.
     stop_better_auto();
 
     auto result = write_hw_fan_mode("AUTO");
     if (result == "OK") {
+        fan_thread_generation++;
         std::lock_guard<std::mutex> lock(fan_state_mutex);
         requested_mode = "AUTO";
         last_fan1_speed.reset();
         last_fan2_speed.reset();
         fan_pair_waiting = 0;
         fan_pair_profile_pending = false;
+        fan_apply_changed.notify_all();
     }
     return result;
 }
@@ -1593,9 +1643,30 @@ void shutdown_fan_controller()
 {
     // Same lock as a mode change: a background restore that is falling back
     // to the firmware touches the Better Auto thread too.
-    std::lock_guard<std::mutex> change_lock(mode_change_mutex);
-    fan_thread_generation++;
-    stop_better_auto();
+    {
+        std::lock_guard<std::mutex> change_lock(mode_change_mutex);
+        bool incomplete_manual = false;
+        {
+            std::lock_guard<std::mutex> apply_lock(fan_apply_mutex);
+            std::lock_guard<std::mutex> state_lock(fan_state_mutex);
+            fan_controller_stopping = true;
+            incomplete_manual = requested_mode == "MANUAL" &&
+                                (fan_pair_profile_pending || !last_fan1_speed || !last_fan2_speed);
+            fan_thread_generation++;
+            better_auto_running = false;
+            fan_pair_worker.request_stop();
+            fan_apply_changed.notify_all();
+        }
+        stop_better_auto();
+        if (incomplete_manual) {
+            std::lock_guard<std::mutex> apply_lock(fan_apply_mutex);
+            fall_back_to_firmware();
+        }
+    }
+    // A worker that was handling a failure can acquire the mode lock to exit.
+    if (fan_pair_worker.joinable()) {
+        fan_pair_worker.join();
+    }
 }
 
 std::string get_fan_speed(const std::string &fan_num)
@@ -1730,6 +1801,7 @@ static void reserve_fan_pair(int generation, int request)
     fan_pair_waiting = request;
     fan_pair_waiting_generation = generation;
     fan_pair_profile_pending = true;
+    fan_apply_changed.notify_all();
 }
 
 static std::string apply_fan_speed(const std::string &fan_num, const std::string &speed,
@@ -1764,18 +1836,28 @@ static std::string apply_fan_speed(const std::string &fan_num, const std::string
     const bool from_client = source == FanSpeedSource::Client || source == FanSpeedSource::ClientPair;
     auto replaced = [&] { return from_client && request < fan_accepted_request[index]; };
     std::unique_lock<std::mutex> apply_lock(fan_apply_mutex);
+    auto session_active = [&] {
+        if (fan_controller_stopping)
+            return false;
+        if (source == FanSpeedSource::BetterAuto)
+            return better_auto_running.load(std::memory_order_acquire);
+        return source == FanSpeedSource::Restore || generation == fan_thread_generation;
+    };
     while (index == 1 && fan_last_apply[0] != std::chrono::steady_clock::time_point::min() &&
-           (source == FanSpeedSource::Restore || source == FanSpeedSource::BetterAuto ||
-            generation == fan_thread_generation) && !replaced()) {
+           session_active() && !replaced()) {
         auto ready_at = fan_last_apply[0] + kFanApplyGap;
         if (std::chrono::steady_clock::now() >= ready_at) {
             break;
         }
-        apply_lock.unlock();
-        std::this_thread::sleep_until(ready_at);
-        apply_lock.lock();
+        fan_apply_changed.wait_until(apply_lock, ready_at);
     }
 
+    if (source == FanSpeedSource::BetterAuto && !session_active()) {
+        return "OK";
+    }
+    if (fan_controller_stopping) {
+        return kManualEndedError;
+    }
     if (from_client || source == FanSpeedSource::Watchdog ||
         source == FanSpeedSource::RestoreLate) {
         std::lock_guard<std::mutex> lock(fan_state_mutex);
@@ -1822,6 +1904,7 @@ static std::string apply_fan_speed(const std::string &fan_num, const std::string
                         if (request >= fan_pair_waiting)
                             fan_pair_waiting = 0;
                         fan_pair_profile_pending = false;
+                        fan_apply_changed.notify_all();
                     }
                 }
             }

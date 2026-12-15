@@ -47,6 +47,9 @@ int main()
     usleep(200'000);
     ok &= expect(current_keyboard_rgb()[0] < 64, "the keyboard should show a dimmed frame");
     ok &= expect(get_keyboard_effect_color() == "64 0 0", "the base colour should be reported undimmed");
+    ok &= expect(set_keyboard_effect("BREATHE", "100") == "OK", "the rate should change without restarting BREATHE");
+    ok &= expect(get_keyboard_effect() == "BREATHE 100", "the new rate should be reported");
+    ok &= expect(get_keyboard_effect_color() == "64 0 0", "a rate change must keep the base colour");
     ok &= expect(set_keyboard_effect("RAINBOW", "50") == "OK", "RAINBOW should start");
     ok &= expect(get_keyboard_effect_color().rfind("ERROR", 0) == 0, "RAINBOW has no colour of its own");
     shutdown_keyboard_effect();

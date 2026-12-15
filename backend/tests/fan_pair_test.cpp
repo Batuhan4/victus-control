@@ -49,6 +49,19 @@ int main(int argc, char **argv)
         ok &= expect(ask("SET_FAN_MODE MANUAL") == "OK", "plain MANUAL should still work");
         ok &= expect(ask("SET_FAN_SPEEDS 4300 x") != "OK", "a bad fan 2 speed should be refused");
         ok &= expect(fan1() == "1700", "fan 1 must not be set when fan 2 is invalid");
+    } else if (scenario == "failed-exit-better-auto") {
+        ok &= expect(ask("SET_FAN_MODE BETTER_AUTO") == "OK", "Better Auto should start");
+        ok &= expect(wait_for([&] { return fan1() != "1700"; }), "Better Auto should set fan 1");
+        fs::rename(board / "pwm1_enable", root / "pwm1_enable");
+        fs::create_directory(board / "pwm1_enable");
+        ok &= expect(ask("SET_FAN_MODE MAX") != "OK", "MAX should fail");
+        fs::remove(board / "pwm1_enable");
+        fs::rename(root / "pwm1_enable", board / "pwm1_enable");
+        ok &= expect(ask("GET_FAN_MODE") == "BETTER_AUTO", "the active mode should stay Better Auto");
+        ok &= expect(wait_for([&] { return fan2() != "1700"; }),
+                     "Better Auto should still control fan 2 after the failed switch");
+        ok &= expect(ask("SET_FAN_MODE AUTO") == "OK", "a subsequent successful switch should work");
+        ok &= expect(ask("GET_FAN_MODE") == "AUTO", "the old controller should release the fans");
     } else if (scenario == "rejected-fan1" || scenario == "rejected-fan2") {
         rejected_fan = scenario == "rejected-fan1" ? 1 : 2;
         auto reply = ask("SET_FAN_MODE MANUAL 4300 4600");
@@ -81,6 +94,22 @@ int main(int argc, char **argv)
             usleep(500'000);
             ok &= expect(fan1() == "3000" && fan2() == "3200", "the newer speeds should win");
             ok &= expect(read(profile) == "MANUAL 3000 3200\n", "the newer speeds should be saved");
+        } else if (scenario == "rapid-pairs") {
+            for (int i = 0; i < 40; ++i) {
+                ok &= expect(ask("SET_FAN_SPEEDS " + std::to_string(3000 + i) + " " +
+                                 std::to_string(3200 + i)) == "OK", "each replacement should be accepted");
+            }
+            ok &= expect(finished(), "the final pair should finish");
+            ok &= expect(fan1() == "3039" && fan2() == "3239", "only the latest pair should take effect");
+            ok &= expect(read(profile) == "MANUAL 3039 3239\n", "the latest pair should be saved");
+        } else if (scenario == "shutdown-in-gap") {
+            auto before = std::chrono::steady_clock::now();
+            shutdown_fan_controller();
+            ok &= expect(std::chrono::steady_clock::now() - before < std::chrono::seconds(3),
+                         "shutdown should wake and join the fan 2 worker");
+            ok &= expect(fan2() == "1700", "no target should be written after shutdown");
+            ok &= expect(ask("GET_FAN_MODE") == "AUTO", "shutdown must not leave an incomplete MANUAL mode active");
+            ok &= expect(read(profile) == "AUTO - -\n", "shutdown should leave the completed profile intact");
         } else if (scenario == "newer-fan1") {
             ok &= expect(ask("SET_FAN_SPEED 1 3000") == "OK", "another client may set fan 1 alone");
             ok &= expect(finished(), "the operation should end");

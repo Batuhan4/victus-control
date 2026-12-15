@@ -302,17 +302,11 @@ const other = (daemon, line) => daemon.answer(line);
 // ---- the sequences -----------------------------------------------------------
 
 const tests = {
-    async 'older backend failed replacement keeps accepted fan 2'() {
-        let { applet, daemon } = await start({ old: true });
-        daemon.hold('SET_FAN_SPEED 1');
-        speed(applet, 5);
-        await advance(300);
-        daemon.fails['SET_FAN_MODE MAX'] = 'ERROR: Failed to write fan mode';
-        applet._setFanMode('MAX');
-        await settle();
-        daemon.release();
+    async 'entering Manual accounts for the faster second fan'() {
+        let { applet, daemon } = await start({ mode: 'AUTO', fans: [2000, 6100] });
+        applet._setFanMode('MANUAL');
         await advance(GAP + 5000);
-        assert.deepStrictEqual([daemon.mode, daemon.fans], ['MANUAL', [4714, 4929]]);
+        assert.deepStrictEqual([daemon.mode, daemon.fans], ['MANUAL', [5800, 6100]]);
     },
     async 'brightness before the Manual acknowledgement'() {
         let { applet, daemon } = await start({ mode: 'AUTO', fans: [4714, 4900] });
@@ -475,34 +469,30 @@ const tests = {
         let { applet } = await start({ effect: 'STATIC 50', fails: { GET_KEYBOARD_COLOR: 'ERROR: RGB File not found' } });
         assert.strictEqual(applet._effects.row.actor.visible, false);
     },
-    async 'an older backend gets both fans too'() {
+    async 'an older backend requires an update for Manual mode'() {
         let { applet, daemon } = await start({ old: true, mode: 'AUTO', fans: [4714, 4900] });
         applet._setFanMode('MANUAL');
-        await advance(GAP + 5000);
-        assert.deepStrictEqual([daemon.mode, daemon.fans], ['MANUAL', [4714, 4929]]);
-        assert.ok(!applet._fanNote.has_style_class_name('victus-error'), applet._fanNote.text);
-        speed(applet, 2);
-        await advance(1000);
-        applet.on_applet_removed_from_panel();
         await advance(GAP + 3000);
-        assert.deepStrictEqual(daemon.fans, [3086, 3171]);
+        assert.deepStrictEqual([daemon.mode, daemon.fans], ['AUTO', [4714, 4900]]);
+        assert.match(applet._fanNote.text, /Update the background service/);
+        applet._setFanMode('MAX');
+        await settle();
+        assert.strictEqual(daemon.mode, 'MAX');
     },
-    async 'an older backend drops fan 2 after a mode cycle'() {
+    async 'an older backend cannot receive a legacy fan target in another Manual session'() {
         let { applet, daemon } = await start({ old: true });
+        // If fan 1 were sent separately, another client could switch modes
+        // before the acknowledgement triggers a separate fan-2 command.
+        daemon.mangle['SET_FAN_SPEED 1'] = reply => {
+            other(daemon, 'SET_FAN_MODE AUTO');
+            other(daemon, 'SET_FAN_MODE MANUAL');
+            return { bytes: frame(reply) };
+        };
         speed(applet, 5);
-        await advance(3000);
-        other(daemon, 'SET_FAN_MODE AUTO');
-        other(daemon, 'SET_FAN_MODE MANUAL');
         await advance(GAP + 3000);
-        assert.deepStrictEqual(daemon.fans, [4714, 2000]);
-    },
-    async 'an older backend that restarts gets no fan 2 from before'() {
-        let { applet, daemon } = await start({ old: true });
-        daemon.mangle['SET_FAN_SPEED 1'] = () => ({ bytes: Buffer.alloc(0), close: true });
-        speed(applet, 5);
-        await advance(GAP + 5000);
-        assert.ok(!daemon.sets().some(line => line.startsWith('SET_FAN_SPEED 2')));
-        assert.strictEqual(applet._connected, true);
+        assert.deepStrictEqual(daemon.fans, [2000, 2000]);
+        assert.ok(!daemon.sets().some(line => line.startsWith('SET_FAN_SPEED ')));
+        assert.match(applet._fanNote.text, /Update the background service/);
     },
     async 'broken replies to a fan command'() {
         let broken = {

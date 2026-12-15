@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <grp.h>
-#include <pwd.h>
 #include <unistd.h>
 #include <vector>
 
@@ -12,8 +11,7 @@ const char *kGroup = "victus";
 
 std::string user_name()
 {
-	const struct passwd *user = getpwuid(getuid());
-	return user != nullptr ? user->pw_name : "$USER";
+	return g_get_user_name();
 }
 
 // In the group on paper, while this session started before that.
@@ -105,7 +103,9 @@ void VictusProblem::show(BackendLink link)
 		heading = "You do not have access yet";
 		explanation = "Only members of the victus group may control the fans and the keyboard. "
 		              "Add yourself with this command in a terminal:";
-		fix = "sudo usermod -aG victus " + user_name();
+		gchar *quoted_user = g_shell_quote(g_get_user_name());
+		fix = std::string("sudo usermod -aG victus -- ") + quoted_user;
+		g_free(quoted_user);
 		next = "Then log out and back in.";
 	} else if (link == BackendLink::NoAnswer) {
 		heading = "The background service does not answer";
