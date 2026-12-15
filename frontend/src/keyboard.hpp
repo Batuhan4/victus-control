@@ -2,7 +2,9 @@
 #define KEYBOARD_HPP
 
 #include <gtk/gtk.h>
+#include <memory>
 #include <string>
+#include <vector>
 #include "socket.hpp"
 
 class VictusKeyboardControl
@@ -10,85 +12,94 @@ class VictusKeyboardControl
 public:
   GtkWidget *keyboard_page;
 
-  VictusKeyboardControl(std::shared_ptr<VictusSocketClient> client);
+  explicit VictusKeyboardControl(std::shared_ptr<VictusSocketClient> client);
+  ~VictusKeyboardControl();
 
-  GtkWidget *get_page();
+  GtkWidget *get_page() { return keyboard_page; }
 
-  // False on boards the backend reports as NONE, which have no addressable
-  // backlight at all and therefore nothing for this card to control.
-  bool backlight_supported() const;
+  // Reads what the keyboard can do and what it shows now. The card stays hidden
+  // until the answer is in, and for good on boards the backend reports as NONE,
+  // which have no backlight to control.
+  void reload();
 
 private:
-  // Material-style on/off for the backlight, top right of the card.
-  GtkWidget *power_switch;
-  GtkWidget *color_button;
-  GtkWidget *colour_row;   // only shown while the SOLID style is selected
-  GdkRGBA current_single_color;
-  GtkLabel *current_color_label;
-  GtkLabel *current_state_label;
+  static constexpr int kZones = 4;
 
-  // New members for keyboard type detection and visualization
+  std::shared_ptr<VictusSocketClient> socket_client;
+
   std::string keyboard_type;  // "SINGLE_ZONE", "FOUR_ZONE" or "NONE"
-  GtkWidget *keyboard_visual; // DrawingArea for visual representation
-  GdkRGBA zone_colors[4];     // Current colors for each zone
+  bool rgb_supported = true;  // false: the light can only be switched on and off
+  bool was_silent = false;    // the last reading got nothing but errors
+  bool keyboard_enabled = false;
+  GdkRGBA zone_colors[kZones];  // the colours chosen; a single zone uses the first
+  GdkRGBA shown_colors[kZones]; // what the preview draws, which an effect changes
 
-  // Lighting effects (animated colour)
-  // One radio per style. FLOW is only created on four-zone boards, where
-  // there is geometry for the colour to travel across.
-  GtkWidget *style_radios[4];
-  int style_count;
-  GtkWidget *effect_speed_scale;
-  GtkWidget *effect_speed_row;
-  std::string current_effect;   // STATIC / RAINBOW / BREATHE / FLOW
-  int current_effect_speed;
+  std::string current_effect = "STATIC";   // STATIC / RAINBOW / BREATHE / FLOW
+  int current_effect_speed = 50;
+
+  // Counts the user's changes, so an answer that was already on its way when
+  // the user changed something does not put the old state back.
+  unsigned changes = 0;
+  bool syncing = false;         // the code, not the user, moves a control
+
+  GtkWidget *power_label;
+  GtkWidget *power_switch;
+  GtkWidget *keyboard_visual;
+  GtkWidget *note;              // what limits the controls below, or what failed
+  GtkWidget *style_row;
+  GtkWidget *style_buttons[4];
+  GtkWidget *speed_row;
+  GtkWidget *speed_scale;
+  guint speed_timer = 0;        // waits for the slider to come to rest
+
+  GtkWidget *colour_rows;       // only shown while the SOLID style is selected
+  GtkWidget *zone_row;
+  GtkWidget *zone_buttons[kZones + 1];
+  int selected_zone = -1;       // -1: the whole keyboard
+  int hovered_zone = -1;
+  struct Swatch {
+    GtkWidget *button;
+    GtkWidget *area;
+    GdkRGBA colour;
+    bool selected;
+  };
+  std::vector<std::unique_ptr<Swatch>> swatches;
+  GtkWidget *colour_label;
+
   // Drives the on-screen preview so the drawn keyboard animates along with the
   // real one. Runs locally rather than polling the backend every frame.
-  guint preview_tick_id;
-  double preview_phase;
-  gint64 preview_last_frame_us;
+  guint preview_tick_id = 0;
+  double preview_phase = 0.0;
+  gint64 preview_last_frame_us = 0;
 
-  // Interactive keyboard
-  int hovered_zone;
-  GtkGesture *click_gesture;
+  bool four_zones() const { return keyboard_type == "FOUR_ZONE"; }
 
-  // Saved colors for toggle restore
-  GdkRGBA saved_zone_colors[4];
+  void build_header();
+  void build_preview();
+  void build_style_controls();
+  void build_colour_controls();
 
-  bool keyboard_enabled;
+  void show_state();
+  void show_colour();
+  void show_error(const std::string &what, const std::string &reply);
+  void read_colours(bool was_read_before);
 
-  void update_keyboard_state(bool enabled);
-  void update_keyboard_state_from_device();
+  void choose_style(const std::string &effect);
+  void choose_colour(const GdkRGBA &colour);
+  void choose_zone(int zone);
+  void switch_power(bool on);
+  void send(ServerCommands type, const std::string &arguments, const std::string &failure);
 
-  void update_keyboard_color(const GdkRGBA &color);
-
-  // New methods
-  void detect_keyboard_type();
-  void build_ui_for_keyboard_type();
-  void update_keyboard_visual();
-  void build_effect_controls();
-  void apply_current_effect();
-  void refresh_effect_from_device();
-  // Shows the colour picker only for SOLID and the speed slider only for the
-  // animated styles, so the card never offers a control that does nothing.
-  void update_control_visibility();
-  void start_preview_animation();
-  void stop_preview_animation();
-  void apply_zone_color_immediately(int zone);
+  void update_preview();
+  int zone_at(double x, double y) const;
 
   static void draw_keyboard_visual(GtkDrawingArea *area, cairo_t *cr, int width,
                                    int height, gpointer data);
-  static gboolean on_keyboard_motion(GtkEventControllerMotion *controller,
-                                     double x, double y, gpointer data);
-  static void on_keyboard_click(GtkGestureClick *gesture, int n_press, double x,
-                                double y, gpointer data);
+  static void draw_swatch(GtkDrawingArea *area, cairo_t *cr, int width,
+                          int height, gpointer data);
   static void on_choose_color_clicked(GtkWidget *widget, gpointer data);
-  static void on_style_toggled(GtkToggleButton *button, gpointer data);
-  static void on_power_switched(GObject *sw, GParamSpec *pspec, gpointer data);
-  static void on_effect_speed_changed(GtkRange *range, gpointer data);
+  static void on_speed_changed(GtkRange *range, gpointer data);
   static gboolean on_preview_tick(gpointer data);
-  static void update_current_color_label(gpointer data);
-
-  std::shared_ptr<VictusSocketClient> socket_client;
 };
 
 #endif

@@ -1,19 +1,19 @@
 #include "socket.hpp"
 #include <cstdint>
+#include <glib.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <iostream>
 #include <cstring>
 #include <vector>
 #include <cerrno>
-#include <future>
-#include <mutex>
 
 bool send_all(int socket, const void *buffer, size_t length) {
   const char *ptr = static_cast<const char *>(buffer);
   while (length > 0) {
-    ssize_t bytes_sent = send(socket, ptr, length, 0);
+    ssize_t bytes_sent = send(socket, ptr, length, MSG_NOSIGNAL);
     if (bytes_sent < 0) {
       if (errno == EINTR) continue;
       return false;
@@ -66,7 +66,24 @@ bool read_u32_le(int socket, uint32_t *value) {
 }
 
 
-VictusSocketClient::VictusSocketClient(const std::string &path) : socket_path(path), sockfd(-1)
+namespace {
+
+// Longer than anything the backend does on purpose: setting fan 2 waits out a
+// 10 s gap after fan 1.
+constexpr int kReplyTimeoutSeconds = 30;
+
+struct Delivery {
+  std::weak_ptr<bool> alive;
+  VictusSocketClient::Reply on_reply;
+  std::string reply;
+};
+
+bool changes_a_setting(const std::string &line) { return line.rfind("SET_", 0) == 0; }
+
+} // namespace
+
+VictusSocketClient::VictusSocketClient(const std::string &path)
+    : socket_path(path), sockfd(-1), alive(std::make_shared<bool>(true))
 {
   command_prefix_map = {
       {GET_FAN_SPEED, "GET_FAN_SPEED"},
@@ -90,12 +107,68 @@ VictusSocketClient::VictusSocketClient(const std::string &path) : socket_path(pa
       {GET_GPU_VRAM, "GET_GPU_VRAM"},
   };
 
-  // Don't connect here, connect on first command
+  // The worker connects on the first command.
+  worker = std::thread(&VictusSocketClient::work, this, std::weak_ptr<bool>(alive));
 }
 
 VictusSocketClient::~VictusSocketClient()
 {
-	close_socket();
+  alive.reset();
+  {
+    std::lock_guard<std::mutex> lock(queue_mutex);
+    stopping = true;
+  }
+  queue_changed.notify_all();
+  worker.join();
+  close_socket();
+}
+
+void VictusSocketClient::request(ServerCommands type, const std::string &arguments, Reply on_reply)
+{
+  std::string line = command_prefix_map.at(type);
+  if (!arguments.empty())
+    line += " " + arguments;
+
+  {
+    std::lock_guard<std::mutex> lock(queue_mutex);
+    queue.push_back({std::move(line), std::move(on_reply)});
+  }
+  queue_changed.notify_one();
+}
+
+void VictusSocketClient::work(std::weak_ptr<bool> still_alive)
+{
+  for (;;) {
+    Job job;
+    {
+      std::unique_lock<std::mutex> lock(queue_mutex);
+      queue_changed.wait(lock, [this] { return stopping || !queue.empty(); });
+
+      // Nobody is left to read an answer, but a setting still has to arrive.
+      while (stopping && !queue.empty() && !changes_a_setting(queue.front().line))
+        queue.pop_front();
+      if (queue.empty())
+        return;
+
+      job = std::move(queue.front());
+      queue.pop_front();
+    }
+
+    std::string reply = send_command(job.line);
+    if (changes_a_setting(job.line))
+      std::cout << job.line << " -> " << reply << std::endl;
+
+    if (!job.on_reply)
+      continue;
+    g_idle_add(
+        +[](gpointer data) -> gboolean {
+          std::unique_ptr<Delivery> delivery(static_cast<Delivery *>(data));
+          if (delivery->alive.lock())
+            delivery->on_reply(delivery->reply);
+          return G_SOURCE_REMOVE;
+        },
+        new Delivery{still_alive, std::move(job.on_reply), std::move(reply)});
+  }
 }
 
 bool VictusSocketClient::connect_to_server()
@@ -103,8 +176,6 @@ bool VictusSocketClient::connect_to_server()
   if (sockfd != -1) {
     return true;
   }
-
-  std::cout << "Connecting to server..." << std::endl;
 
   sockfd = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (sockfd == -1)
@@ -118,14 +189,22 @@ bool VictusSocketClient::connect_to_server()
   addr.sun_family = AF_UNIX;
   strncpy(addr.sun_path, socket_path.c_str(), sizeof(addr.sun_path) - 1);
 
-  // Try to connect with a timeout
 	if (connect(sockfd, (struct sockaddr *)&addr, sizeof(addr)) == -1)
 	{
-		std::cerr << "Failed to connect to the server: " << strerror(errno) << std::endl;
+    const int reason = errno;
+    const BackendLink state = (reason == EACCES || reason == EPERM)
+                                  ? BackendLink::NoPermission
+                                  : BackendLink::NotRunning;
+    // Said once, not on every retry.
+    if (link_state.exchange(state) != state)
+      std::cerr << "Failed to connect to the server: " << strerror(reason) << std::endl;
     close(sockfd);
     sockfd = -1;
     return false;
   }
+
+  struct timeval timeout = {kReplyTimeoutSeconds, 0};
+  setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 
   std::cout << "Connection to server successful." << std::endl;
   return true;
@@ -134,73 +213,51 @@ bool VictusSocketClient::connect_to_server()
 void VictusSocketClient::close_socket()
 {
   if (sockfd != -1) {
-    std::cout << "Closing the connection..." << std::endl;
     close(sockfd);
     sockfd = -1;
-    std::cout << "Connection closed." << std::endl;
   }
 }
 
 std::string VictusSocketClient::send_command(const std::string &command)
 {
-  std::lock_guard<std::mutex> lock(socket_mutex);
+  const uint32_t len = static_cast<uint32_t>(command.length());
 
-  if (sockfd == -1) {
-    if (!connect_to_server()) {
+  // A backend that was restarted leaves a dead connection behind, which shows
+  // on the first write. Nothing was delivered then, so trying once more on a
+  // new connection is safe.
+  bool sent = false;
+  for (int attempt = 0; attempt < 2 && !sent; attempt++) {
+    if (!connect_to_server())
       return "ERROR: No server connection";
-    }
+    sent = send_u32_le(sockfd, len) && send_all(sockfd, command.c_str(), len);
+    if (!sent)
+      close_socket();
   }
-
-  uint32_t len = static_cast<uint32_t>(command.length());
-  if (!send_u32_le(sockfd, len) || !send_all(sockfd, command.c_str(), len)) {
-    std::cerr << "Failed to send command, closing socket." << std::endl;
-    close_socket();
+  if (!sent) {
+    link_state = BackendLink::NotRunning;
     return "ERROR: Failed to send command";
   }
 
-  uint32_t response_len = 0;
-  if (!read_u32_le(sockfd, &response_len)) {
-    std::cerr << "Failed to read response length, closing socket." << std::endl;
+  auto give_up = [this](const char *why) {
+    const bool timed_out = (errno == EAGAIN || errno == EWOULDBLOCK);
+    link_state = timed_out ? BackendLink::NoAnswer : BackendLink::NotRunning;
+    std::cerr << why << ", closing socket." << std::endl;
     close_socket();
-    return "ERROR: Failed to read response length";
-  }
+    return std::string("ERROR: ") + why;
+  };
 
-  if (response_len > 4096) { // Sanity check
-        std::cerr << "Response too long (" << response_len << " bytes), closing socket." << std::endl;
-    close_socket();
-    return "ERROR: Response too long";
-  }
+  errno = 0;
+  uint32_t response_len = 0;
+  if (!read_u32_le(sockfd, &response_len))
+    return give_up("Failed to read response length");
+
+  if (response_len > 4096) // Sanity check
+    return give_up("Response too long");
 
   std::vector<char> buffer(response_len);
-  if (!read_all(sockfd, buffer.data(), response_len)) {
-    std::cerr << "Failed to read response, closing socket." << std::endl;
-    close_socket();
-    return "ERROR: Failed to read response";
-  }
+  if (!read_all(sockfd, buffer.data(), response_len))
+    return give_up("Failed to read response");
 
+  link_state = BackendLink::Connected;
   return std::string(buffer.begin(), buffer.end());
-}
-
-std::future<std::string> VictusSocketClient::send_command_async(ServerCommands type, const std::string &command)
-{
-	return std::async(std::launch::async, [this, type, command]()
-					  {
-    auto it = command_prefix_map.find(type);
-		if (it != command_prefix_map.end())
-		{
-      std::string full_command = it->second;
-			if (!command.empty())
-			{
-				if (it->second.back() != ' ')
-				{
-          full_command += " ";
-        }
-        full_command += command;
-      }
-      std::cout << "Sending command: " << full_command << std::endl;
-      auto result = send_command(full_command);
-      std::cout << "Received response: " << result << std::endl;
-      return result;
-    }
-		return std::string("ERROR: Unknown command type"); });
 }

@@ -7,12 +7,70 @@
 
 namespace {
 
-constexpr int kFourZoneCount = 4;
 constexpr int kKeyboardRows = 4;
 constexpr int kKeyboardColumns = 16;
-constexpr int kKeyWidth = 24;
-constexpr int kKeyHeight = 24;
+constexpr int kKeySize = 24;
 constexpr int kKeySpacing = 4;
+constexpr int kDeckPadding = 12;
+constexpr int kDeckWidth =
+    kKeyboardColumns * (kKeySize + kKeySpacing) - kKeySpacing + 2 * kDeckPadding;
+constexpr int kDeckHeight =
+    kKeyboardRows * (kKeySize + kKeySpacing) - kKeySpacing + 2 * kDeckPadding;
+
+// The slider has to rest this long before a speed is sent, so a drag is one
+// request and not one per step.
+constexpr guint kSliderRestMs = 250;
+
+struct Style {
+  const char *command;
+  const char *label;
+  const char *description;
+};
+
+constexpr Style kStyles[4] = {
+    {"STATIC", "Solid", ""},
+    {"RAINBOW", "Rainbow", "The whole keyboard goes through all colours."},
+    {"BREATHE", "Breathe",
+     "Your last colour fades in and out. To breathe in another one, pick it "
+     "under Solid first."},
+    {"FLOW", "Flow", "The colours travel across the keyboard from left to right."},
+};
+
+// The same names and values as in the GNOME extension.
+struct Preset {
+  const char *name;
+  int red, green, blue;
+};
+
+constexpr Preset kPresets[] = {
+    {"White", 255, 255, 255}, {"Red", 255, 0, 0},     {"Orange", 255, 128, 0},
+    {"Yellow", 255, 255, 0},  {"Green", 0, 255, 0},   {"Cyan", 0, 255, 255},
+    {"Blue", 0, 0, 255},      {"Purple", 128, 0, 255}, {"Magenta", 255, 0, 255},
+};
+
+// The zones as the user sees them, left to right, with the backend's numbers.
+struct Zone {
+  int index;
+  const char *label;
+};
+
+constexpr Zone kZoneChoices[] = {
+    {-1, "All"}, {2, "Left"}, {3, "WASD"}, {1, "Middle"}, {0, "Right"}};
+
+// Cycle period at the slowest and fastest speed. Kept in step with the same
+// constants in backend/src/effects.cpp so the preview runs at the rate the
+// keyboard actually animates.
+constexpr double kSlowestPeriodSec = 24.0;
+constexpr double kFastestPeriodSec = 1.2;
+
+// Zones left to right: far left, WASD, middle, right — the path the colour
+// travels along in FLOW.
+constexpr int kFlowOrder[4] = {2, 3, 1, 0};
+
+double effect_period(int speed) {
+  double t = (std::clamp(speed, 1, 100) - 1.0) / 99.0;
+  return kSlowestPeriodSec + t * (kFastestPeriodSec - kSlowestPeriodSec);
+}
 
 bool parse_rgb_triplet(const std::string &rgb_string, GdkRGBA *color) {
   std::stringstream ss(rgb_string);
@@ -35,199 +93,77 @@ bool parse_rgb_triplet(const std::string &rgb_string, GdkRGBA *color) {
   return true;
 }
 
-bool is_color_off(const GdkRGBA &color) {
-  return color.red <= 0.01 && color.green <= 0.01 && color.blue <= 0.01;
+int channel(float value) { return static_cast<int>(std::lround(value * 255.0)); }
+
+std::string rgb_triplet(const GdkRGBA &color) {
+  return std::to_string(channel(color.red)) + " " +
+         std::to_string(channel(color.green)) + " " +
+         std::to_string(channel(color.blue));
 }
 
-bool any_zone_has_color(const GdkRGBA zone_colors[kFourZoneCount]) {
-  for (int i = 0; i < kFourZoneCount; i++) {
-    if (!is_color_off(zone_colors[i]))
-      return true;
+bool same_colour(const GdkRGBA &a, const GdkRGBA &b) {
+  return rgb_triplet(a) == rgb_triplet(b);
+}
+
+// "Red" for the colours that have a name here, "#12AB34" for the others.
+std::string colour_name(const GdkRGBA &color) {
+  for (const Preset &preset : kPresets) {
+    if (channel(color.red) == preset.red && channel(color.green) == preset.green &&
+        channel(color.blue) == preset.blue)
+      return preset.name;
   }
-
-  return false;
+  char hex[8];
+  g_snprintf(hex, sizeof(hex), "#%02X%02X%02X", channel(color.red),
+             channel(color.green), channel(color.blue));
+  return hex;
 }
 
-void get_keyboard_visual_origin(GtkWidget *widget, int *start_x, int *start_y) {
-  const int total_width = kKeyboardColumns * (kKeyWidth + kKeySpacing) - kKeySpacing;
-  const int total_height = kKeyboardRows * (kKeyHeight + kKeySpacing) - kKeySpacing;
-  const int width = gtk_widget_get_width(widget);
-  const int height = gtk_widget_get_height(widget);
+bool is_error(const std::string &reply) { return reply.rfind("ERROR", 0) == 0; }
 
-  *start_x = (width - total_width) / 2;
-  *start_y = (height - total_height) / 2;
-}
+GdkRGBA hsv_to_rgba(double hue, double saturation, double value) {
+  hue -= std::floor(hue);
 
-} // namespace
+  double sector = hue * 6.0;
+  int index = static_cast<int>(sector) % 6;
+  double fraction = sector - std::floor(sector);
 
-VictusKeyboardControl::VictusKeyboardControl(
-    std::shared_ptr<VictusSocketClient> client)
-    : socket_client(client) {
-  // No outer margins: this box is the card, padded by the stylesheet.
-  keyboard_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
+  double p = value * (1.0 - saturation);
+  double q = value * (1.0 - saturation * fraction);
+  double t = value * (1.0 - saturation * (1.0 - fraction));
 
-  // Initialize zone colors to white (will be overwritten after detecting
-  // keyboard type)
-  for (int i = 0; i < kFourZoneCount; i++) {
-    zone_colors[i] = {1.0, 1.0, 1.0, 1.0};
-    saved_zone_colors[i] = {1.0, 1.0, 1.0, 1.0};
+  GdkRGBA rgba = {0.0f, 0.0f, 0.0f, 1.0f};
+  switch (index) {
+  case 0: rgba.red = value; rgba.green = t;     rgba.blue = p;     break;
+  case 1: rgba.red = q;     rgba.green = value; rgba.blue = p;     break;
+  case 2: rgba.red = p;     rgba.green = value; rgba.blue = t;     break;
+  case 3: rgba.red = p;     rgba.green = q;     rgba.blue = value; break;
+  case 4: rgba.red = t;     rgba.green = p;     rgba.blue = value; break;
+  default: rgba.red = value; rgba.green = p;    rgba.blue = q;     break;
   }
-
-  keyboard_enabled = false;
-  hovered_zone = -1;       // No zone hovered initially
-
-  effect_speed_scale = nullptr;
-  effect_speed_row = nullptr;
-  current_effect = "STATIC";
-  current_effect_speed = 50;
-  preview_tick_id = 0;
-  preview_phase = 0.0;
-  preview_last_frame_us = 0;
-
-  // Detect keyboard type first
-  detect_keyboard_type();
-
-  // Read initial zone colors from device
-  if (keyboard_type == "FOUR_ZONE") {
-    for (int i = 0; i < kFourZoneCount; i++) {
-      auto color_future = socket_client->send_command_async(
-          GET_KEYBOARD_ZONE_COLOR, std::to_string(i));
-      std::string color_str = color_future.get();
-
-      if (color_str.find("ERROR") == std::string::npos)
-        parse_rgb_triplet(color_str, &zone_colors[i]);
-    }
-
-    keyboard_enabled = any_zone_has_color(zone_colors);
-    if (keyboard_enabled) {
-      for (int i = 0; i < kFourZoneCount; i++)
-        saved_zone_colors[i] = zone_colors[i];
-    }
-  }
-
-  // Build UI based on keyboard type
-  build_ui_for_keyboard_type();
-
-  // Update state from device
-  update_keyboard_state_from_device();
-  update_current_color_label(this);
-  refresh_effect_from_device();
+  return rgba;
 }
 
-void VictusKeyboardControl::detect_keyboard_type() {
-  auto type_future = socket_client->send_command_async(GET_KEYBOARD_TYPE);
-  keyboard_type = type_future.get();
+// Inverse of hsv_to_rgba for fully saturated colours: recovers the position in
+// the hue cycle, so the preview can be started in step with the keyboard.
+double rgba_to_hue(const GdkRGBA &color) {
+  double r = color.red, g = color.green, b = color.blue;
+  double max = std::max({r, g, b});
+  double min = std::min({r, g, b});
+  double delta = max - min;
 
-  if (keyboard_type.find("ERROR") != std::string::npos) {
-    // Fallback to SINGLE_ZONE if error
-    keyboard_type = "SINGLE_ZONE";
-  }
+  if (delta <= 0.0)
+    return 0.0;
 
-  std::cout << "Detected keyboard type: " << keyboard_type << std::endl;
-}
+  double hue;
+  if (max == r)
+    hue = (g - b) / delta;
+  else if (max == g)
+    hue = 2.0 + (b - r) / delta;
+  else
+    hue = 4.0 + (r - g) / delta;
 
-bool VictusKeyboardControl::backlight_supported() const {
-  return keyboard_type != "NONE";
-}
-
-void VictusKeyboardControl::apply_zone_color_immediately(int zone) {
-  if (zone < 0 || zone > 3)
-    return;
-
-  const GdkRGBA &color = zone_colors[zone];
-  int r = (int)(color.red * 255);
-  int g = (int)(color.green * 255);
-  int b = (int)(color.blue * 255);
-
-  auto value = std::to_string(zone) + " " + std::to_string(r) + " " +
-               std::to_string(g) + " " + std::to_string(b);
-  auto color_state =
-      socket_client->send_command_async(SET_KEYBOARD_ZONE_COLOR, value);
-  std::string result = color_state.get();
-  if (result != "OK")
-    std::cerr << "Failed to update keyboard zone " << zone
-              << " color!: " << result << std::endl;
-}
-
-namespace {
-
-GtkWidget *make_field_label(const char *text) {
-  GtkWidget *label = gtk_label_new(text);
-  gtk_widget_add_css_class(label, "field-label");
-  gtk_widget_set_halign(label, GTK_ALIGN_START);
-  return label;
-}
-
-} // namespace
-
-void VictusKeyboardControl::build_ui_for_keyboard_type() {
-  // Header: title on the left, backlight switch on the right.
-  GtkWidget *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-  GtkWidget *header_icon =
-      gtk_image_new_from_icon_name("input-keyboard-symbolic");
-  gtk_widget_add_css_class(header_icon, "section-icon");
-  GtkWidget *header_label = gtk_label_new("KEYBOARD LIGHTING");
-  gtk_widget_add_css_class(header_label, "section-title");
-
-  GtkWidget *header_spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_widget_set_hexpand(header_spacer, TRUE);
-
-  power_switch = gtk_switch_new();
-  gtk_widget_set_valign(power_switch, GTK_ALIGN_CENTER);
-  gtk_widget_add_css_class(power_switch, "power-switch");
-  g_signal_connect(power_switch, "notify::active",
-                   G_CALLBACK(on_power_switched), this);
-
-  gtk_box_append(GTK_BOX(header), header_icon);
-  gtk_box_append(GTK_BOX(header), header_label);
-  gtk_box_append(GTK_BOX(header), header_spacer);
-  gtk_box_append(GTK_BOX(header), power_switch);
-  gtk_box_append(GTK_BOX(keyboard_page), header);
-
-  // The preview is the centrepiece of the card, so it goes directly under the
-  // header and gets the room to be read at a glance.
-  keyboard_visual = gtk_drawing_area_new();
-  gtk_widget_set_size_request(keyboard_visual, 500, 150);
-  gtk_widget_set_halign(keyboard_visual, GTK_ALIGN_CENTER);
-  gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(keyboard_visual),
-                                 (GtkDrawingAreaDrawFunc)draw_keyboard_visual,
-                                 this, nullptr);
-  gtk_box_append(GTK_BOX(keyboard_page), keyboard_visual);
-
-  current_single_color = {1.0f, 1.0f, 1.0f, 1.0f};
-
-  if (keyboard_type == "FOUR_ZONE") {
-    // Per-zone editing: hover to highlight, click to recolour that zone.
-    GtkEventController *motion_controller = gtk_event_controller_motion_new();
-    g_signal_connect(motion_controller, "motion",
-                     G_CALLBACK(on_keyboard_motion), this);
-    gtk_widget_add_controller(keyboard_visual, motion_controller);
-
-    click_gesture = gtk_gesture_click_new();
-    g_signal_connect(click_gesture, "pressed", G_CALLBACK(on_keyboard_click),
-                     this);
-    gtk_widget_add_controller(keyboard_visual,
-                              GTK_EVENT_CONTROLLER(click_gesture));
-
-    GtkWidget *info_label =
-        gtk_label_new("Click a zone on the preview to recolour it");
-    gtk_widget_add_css_class(info_label, "status-line");
-    gtk_widget_set_halign(info_label, GTK_ALIGN_CENTER);
-    gtk_box_append(GTK_BOX(keyboard_page), info_label);
-  }
-
-  // Style radios, speed slider and colour picker.
-  build_effect_controls();
-
-  // Status strip
-  // The switch in the header already says on or off, so the strip carries
-  // only the colour.
-  current_color_label = GTK_LABEL(gtk_label_new(""));
-  current_state_label = nullptr;
-  gtk_widget_add_css_class(GTK_WIDGET(current_color_label), "status-line");
-  gtk_widget_add_css_class(GTK_WIDGET(current_color_label), "mono");
-  gtk_widget_set_halign(GTK_WIDGET(current_color_label), GTK_ALIGN_CENTER);
-  gtk_box_append(GTK_BOX(keyboard_page), GTK_WIDGET(current_color_label));
+  hue /= 6.0;
+  return hue - std::floor(hue);
 }
 
 int get_zone_at_position(int row, int col) {
@@ -251,8 +187,6 @@ int get_zone_at_position(int row, int col) {
     return 0;
   }
 }
-
-namespace {
 
 void rounded_rect(cairo_t *cr, double x, double y, double w, double h,
                   double radius) {
@@ -303,228 +237,449 @@ void draw_key(cairo_t *cr, double x, double y, double w, double h,
   cairo_stroke(cr);
 }
 
+GtkWidget *make_row(const char *caption) {
+  GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+  GtkWidget *label = gtk_label_new(caption);
+  gtk_widget_add_css_class(label, "field-label");
+  gtk_widget_add_css_class(label, "row-label");
+  gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+  gtk_box_append(GTK_BOX(row), label);
+  return row;
+}
+
+// A segmented control: grouped toggle buttons, which are drawn entirely by
+// this app's stylesheet. Radio indicators are painted by the desktop theme
+// and came out as mismatched boxes on some of them.
+GtkWidget *make_segments(const char *name) {
+  GtkWidget *segments = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
+  gtk_box_set_homogeneous(GTK_BOX(segments), TRUE);
+  gtk_widget_set_hexpand(segments, TRUE);
+  gtk_widget_add_css_class(segments, "segmented");
+  gtk_accessible_update_property(GTK_ACCESSIBLE(segments),
+                                 GTK_ACCESSIBLE_PROPERTY_LABEL, name, -1);
+  return segments;
+}
+
+GtkWidget *add_segment(GtkWidget *segments, const char *label, GtkWidget *group) {
+  GtkWidget *button = gtk_toggle_button_new_with_label(label);
+  gtk_widget_set_hexpand(button, TRUE);
+  if (group != nullptr)
+    gtk_toggle_button_set_group(GTK_TOGGLE_BUTTON(button), GTK_TOGGLE_BUTTON(group));
+  gtk_box_append(GTK_BOX(segments), button);
+  return button;
+}
+
 } // namespace
 
-void VictusKeyboardControl::draw_keyboard_visual(GtkDrawingArea *area,
-                                                 cairo_t *cr, int width,
-                                                 int height, gpointer data) {
-  VictusKeyboardControl *self = static_cast<VictusKeyboardControl *>(data);
+VictusKeyboardControl::VictusKeyboardControl(
+    std::shared_ptr<VictusSocketClient> client)
+    : socket_client(std::move(client)) {
+  for (int i = 0; i < kZones; i++)
+    zone_colors[i] = shown_colors[i] = {1.0, 1.0, 1.0, 1.0};
 
-  int total_width = kKeyboardColumns * (kKeyWidth + kKeySpacing) - kKeySpacing;
-  int total_height = kKeyboardRows * (kKeyHeight + kKeySpacing) - kKeySpacing;
-  int start_x = (width - total_width) / 2;
-  int start_y = (height - total_height) / 2;
+  // No outer margins: this box is the card, padded by the stylesheet.
+  keyboard_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
+  gtk_widget_set_visible(keyboard_page, FALSE);
 
-  // Chassis the keys sit in, so the panel reads as a laptop deck rather than
-  // squares floating on the window background.
-  const double pad = 12.0;
-  cairo_set_source_rgb(cr, 0.043, 0.055, 0.075);
-  rounded_rect(cr, start_x - pad, start_y - pad, total_width + pad * 2,
-               total_height + pad * 2, 8.0);
-  cairo_fill_preserve(cr);
-  cairo_set_source_rgba(cr, 0.14, 0.19, 0.25, 1.0);
-  cairo_set_line_width(cr, 1.0);
-  cairo_stroke(cr);
-
-  cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-
-  for (int row = 0; row < kKeyboardRows; row++) {
-    for (int col = 0; col < kKeyboardColumns; col++) {
-      double x = start_x + col * (kKeyWidth + kKeySpacing);
-      double y = start_y + row * (kKeyHeight + kKeySpacing);
-
-      GdkRGBA color;
-      int zone = -1;
-      if (self->keyboard_type == "FOUR_ZONE") {
-        zone = get_zone_at_position(row, col);
-        color = self->zone_colors[zone];
-      } else {
-        color = self->current_single_color;
-      }
-
-      draw_key(cr, x, y, kKeyWidth, kKeyHeight, color, self->keyboard_enabled);
-
-      // Outline the hovered zone so it is obvious which one a click will edit.
-      if (zone >= 0 && zone == self->hovered_zone) {
-        double luminance =
-            0.299 * color.red + 0.587 * color.green + 0.114 * color.blue;
-        if (luminance > 0.7)
-          cairo_set_source_rgba(cr, 0.05, 0.05, 0.05, 0.9);
-        else
-          cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.9);
-        cairo_set_line_width(cr, 2.0);
-        rounded_rect(cr, x - 1, y - 1, kKeyWidth + 2, kKeyHeight + 2, 5.0);
-        cairo_stroke(cr);
-      }
-    }
-  }
+  build_header();
+  build_preview();
+  build_style_controls();
+  build_colour_controls();
 }
 
-gboolean
-VictusKeyboardControl::on_keyboard_motion(GtkEventControllerMotion *controller,
-                                          double x, double y, gpointer data) {
-  VictusKeyboardControl *self = static_cast<VictusKeyboardControl *>(data);
-
-  // Calculate which zone the mouse is over
-  int start_x;
-  int start_y;
-  get_keyboard_visual_origin(self->keyboard_visual, &start_x, &start_y);
-
-  // Check if within keyboard bounds
-  if (x < start_x || y < start_y) {
-    if (self->hovered_zone != -1) {
-      self->hovered_zone = -1;
-      self->update_keyboard_visual();
-    }
-    return FALSE;
-  }
-
-  // Calculate row and column
-  int col = (int)((x - start_x) / (kKeyWidth + kKeySpacing));
-  int row = (int)((y - start_y) / (kKeyHeight + kKeySpacing));
-
-  if (row >= 0 && row < kKeyboardRows && col >= 0 && col < kKeyboardColumns) {
-    int zone = get_zone_at_position(row, col);
-    if (zone != self->hovered_zone) {
-      self->hovered_zone = zone;
-      self->update_keyboard_visual();
-    }
-  } else {
-    if (self->hovered_zone != -1) {
-      self->hovered_zone = -1;
-      self->update_keyboard_visual();
-    }
-  }
-
-  return FALSE;
+VictusKeyboardControl::~VictusKeyboardControl() {
+  if (preview_tick_id != 0)
+    g_source_remove(preview_tick_id);
+  if (speed_timer != 0)
+    g_source_remove(speed_timer);
 }
 
-void VictusKeyboardControl::on_keyboard_click(GtkGestureClick *gesture,
-                                              int n_press, double x, double y,
-                                              gpointer data) {
-  VictusKeyboardControl *self = static_cast<VictusKeyboardControl *>(data);
+// --- Building the card ------------------------------------------------------
 
-  // Calculate which zone was clicked
-  int start_x;
-  int start_y;
-  get_keyboard_visual_origin(self->keyboard_visual, &start_x, &start_y);
+void VictusKeyboardControl::build_header() {
+  GtkWidget *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+  GtkWidget *header_icon =
+      gtk_image_new_from_icon_name("input-keyboard-symbolic");
+  gtk_widget_add_css_class(header_icon, "section-icon");
+  GtkWidget *header_label = gtk_label_new("KEYBOARD LIGHTING");
+  gtk_label_set_xalign(GTK_LABEL(header_label), 0.0f);
+  gtk_widget_set_hexpand(header_label, TRUE);
+  gtk_widget_add_css_class(header_label, "section-title");
 
-  int col = (int)((x - start_x) / (kKeyWidth + kKeySpacing));
-  int row = (int)((y - start_y) / (kKeyHeight + kKeySpacing));
+  power_label = gtk_label_new("");
+  gtk_widget_add_css_class(power_label, "status-line");
+  power_switch = gtk_switch_new();
+  gtk_widget_set_valign(power_switch, GTK_ALIGN_CENTER);
+  gtk_widget_add_css_class(power_switch, "power-switch");
+  gtk_accessible_update_property(GTK_ACCESSIBLE(power_switch),
+                                 GTK_ACCESSIBLE_PROPERTY_LABEL,
+                                 "Keyboard light", -1);
+  g_signal_connect(power_switch, "notify::active",
+                   G_CALLBACK(+[](GObject *sw, GParamSpec *, gpointer data) {
+                     auto *self = static_cast<VictusKeyboardControl *>(data);
+                     if (!self->syncing)
+                       self->switch_power(gtk_switch_get_active(GTK_SWITCH(sw)));
+                   }),
+                   this);
 
-  if (row >= 0 && row < kKeyboardRows && col >= 0 && col < kKeyboardColumns) {
-    int zone = get_zone_at_position(row, col);
+  gtk_box_append(GTK_BOX(header), header_icon);
+  gtk_box_append(GTK_BOX(header), header_label);
+  gtk_box_append(GTK_BOX(header), power_label);
+  gtk_box_append(GTK_BOX(header), power_switch);
+  gtk_box_append(GTK_BOX(keyboard_page), header);
+}
 
-    GtkWindow *toplevel = GTK_WINDOW(gtk_widget_get_root(self->keyboard_visual));
+void VictusKeyboardControl::build_preview() {
+  // The preview is the centrepiece of the card, so it goes directly under the
+  // header. It shrinks with the window instead of setting its smallest width.
+  keyboard_visual = gtk_drawing_area_new();
+  gtk_widget_set_size_request(keyboard_visual, 280, 136);
+  gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(keyboard_visual),
+                                 draw_keyboard_visual, this, nullptr);
 
-    GtkColorDialog *dialog = gtk_color_dialog_new();
-    gtk_color_dialog_set_title(dialog, "Choose Color for Zone");
-    gtk_color_dialog_set_modal(dialog, TRUE);
-    gtk_color_dialog_set_with_alpha(dialog, FALSE);
+  // On four-zone boards a click selects the zone to recolour; the buttons
+  // below do the same from the keyboard.
+  GtkEventController *motion = gtk_event_controller_motion_new();
+  g_signal_connect(motion, "motion",
+                   G_CALLBACK(+[](GtkEventControllerMotion *, double x, double y, gpointer data) {
+                     auto *self = static_cast<VictusKeyboardControl *>(data);
+                     int zone = self->zone_at(x, y);
+                     if (zone == self->hovered_zone)
+                       return;
+                     self->hovered_zone = zone;
+                     gtk_widget_set_cursor_from_name(self->keyboard_visual,
+                                                     zone >= 0 ? "pointer" : nullptr);
+                     gtk_widget_queue_draw(self->keyboard_visual);
+                   }),
+                   this);
+  g_signal_connect(motion, "leave",
+                   G_CALLBACK(+[](GtkEventControllerMotion *, gpointer data) {
+                     auto *self = static_cast<VictusKeyboardControl *>(data);
+                     self->hovered_zone = -1;
+                     gtk_widget_queue_draw(self->keyboard_visual);
+                   }),
+                   this);
+  gtk_widget_add_controller(keyboard_visual, motion);
 
-    const GdkRGBA &initial_color =
-        self->keyboard_enabled ? self->zone_colors[zone]
-                               : self->saved_zone_colors[zone];
+  GtkGesture *click = gtk_gesture_click_new();
+  g_signal_connect(click, "pressed",
+                   G_CALLBACK(+[](GtkGestureClick *, int, double x, double y, gpointer data) {
+                     auto *self = static_cast<VictusKeyboardControl *>(data);
+                     int zone = self->zone_at(x, y);
+                     if (zone >= 0)
+                       self->choose_zone(zone);
+                   }),
+                   this);
+  gtk_widget_add_controller(keyboard_visual, GTK_EVENT_CONTROLLER(click));
+  gtk_box_append(GTK_BOX(keyboard_page), keyboard_visual);
+}
 
-    struct CallbackData {
-      VictusKeyboardControl *self;
-      int zone;
-      GtkColorDialog *dialog;
-    };
-    auto *cb = new CallbackData{self, zone, dialog};
+void VictusKeyboardControl::build_style_controls() {
+  style_row = make_row("STYLE");
+  GtkWidget *segments = make_segments("Lighting style");
+  for (int i = 0; i < 4; i++) {
+    style_buttons[i] = add_segment(segments, kStyles[i].label,
+                                   i > 0 ? style_buttons[0] : nullptr);
+    g_object_set_data(G_OBJECT(style_buttons[i]), "style", GINT_TO_POINTER(i));
+    g_signal_connect(style_buttons[i], "toggled",
+                     G_CALLBACK(+[](GtkToggleButton *button, gpointer data) {
+                       // Also fires for the button being switched off.
+                       auto *self = static_cast<VictusKeyboardControl *>(data);
+                       if (self->syncing || !gtk_toggle_button_get_active(button))
+                         return;
+                       int style = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "style"));
+                       self->choose_style(kStyles[style].command);
+                     }),
+                     this);
+  }
+  gtk_box_append(GTK_BOX(style_row), segments);
+  gtk_box_append(GTK_BOX(keyboard_page), style_row);
 
-    gtk_color_dialog_choose_rgba(
-        dialog, toplevel, &initial_color, nullptr,
-        [](GObject *source, GAsyncResult *result, gpointer user_data) {
-          auto *cb = static_cast<CallbackData *>(user_data);
-          GError *error = nullptr;
-          GdkRGBA *color = gtk_color_dialog_choose_rgba_finish(
-              GTK_COLOR_DIALOG(source), result, &error);
+  speed_row = make_row("SPEED");
+  speed_scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 1, 100, 1);
+  gtk_scale_set_draw_value(GTK_SCALE(speed_scale), TRUE);
+  gtk_scale_set_value_pos(GTK_SCALE(speed_scale), GTK_POS_RIGHT);
+  // The time one cycle takes means more than a number from 1 to 100.
+  gtk_scale_set_format_value_func(
+      GTK_SCALE(speed_scale),
+      [](GtkScale *, double value, gpointer) {
+        return g_strdup_printf("every %.0f s", effect_period(static_cast<int>(value)));
+      },
+      nullptr, nullptr);
+  gtk_widget_set_hexpand(speed_scale, TRUE);
+  gtk_accessible_update_property(GTK_ACCESSIBLE(speed_scale),
+                                 GTK_ACCESSIBLE_PROPERTY_LABEL, "Effect speed", -1);
+  g_signal_connect(speed_scale, "value-changed", G_CALLBACK(on_speed_changed), this);
+  gtk_box_append(GTK_BOX(speed_row), speed_scale);
+  gtk_box_append(GTK_BOX(keyboard_page), speed_row);
+}
 
-          if (color) {
-            if (!cb->self->keyboard_enabled) {
-              cb->self->saved_zone_colors[cb->zone] = *color;
-            } else {
-              cb->self->zone_colors[cb->zone] = *color;
-              cb->self->apply_zone_color_immediately(cb->zone);
-              cb->self->update_keyboard_visual();
-              VictusKeyboardControl::update_current_color_label(cb->self);
-            }
-            gdk_rgba_free(color);
-          } else if (error && error->code != GTK_DIALOG_ERROR_DISMISSED) {
-            std::cerr << "Color dialog error: " << error->message << std::endl;
+void VictusKeyboardControl::build_colour_controls() {
+  colour_rows = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
+
+  zone_row = make_row("KEYS");
+  GtkWidget *zones = make_segments("Keys to colour");
+  for (int i = 0; i <= kZones; i++) {
+    zone_buttons[i] = add_segment(zones, kZoneChoices[i].label,
+                                  i > 0 ? zone_buttons[0] : nullptr);
+    g_object_set_data(G_OBJECT(zone_buttons[i]), "zone",
+                      GINT_TO_POINTER(kZoneChoices[i].index));
+    g_signal_connect(zone_buttons[i], "toggled",
+                     G_CALLBACK(+[](GtkToggleButton *button, gpointer data) {
+                       auto *self = static_cast<VictusKeyboardControl *>(data);
+                       if (!self->syncing && gtk_toggle_button_get_active(button))
+                         self->choose_zone(GPOINTER_TO_INT(
+                             g_object_get_data(G_OBJECT(button), "zone")));
+                     }),
+                     this);
+  }
+  gtk_box_append(GTK_BOX(zone_row), zones);
+  gtk_box_append(GTK_BOX(colour_rows), zone_row);
+
+  GtkWidget *colour_row = make_row("COLOUR");
+  GtkWidget *flow = gtk_flow_box_new();
+  gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(flow), GTK_SELECTION_NONE);
+  gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(flow), 5);
+  gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(flow), 10);
+  gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(flow), 4);
+  gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(flow), 4);
+  gtk_widget_set_hexpand(flow, TRUE);
+
+  auto add_to_flow = [flow](GtkWidget *widget) {
+    GtkWidget *child = gtk_flow_box_child_new();
+    gtk_flow_box_child_set_child(GTK_FLOW_BOX_CHILD(child), widget);
+    gtk_widget_set_focusable(child, FALSE);
+    gtk_widget_set_halign(child, GTK_ALIGN_START);
+    gtk_flow_box_append(GTK_FLOW_BOX(flow), child);
+  };
+  for (const Preset &preset : kPresets) {
+    auto swatch = std::make_unique<Swatch>();
+    swatch->colour = {preset.red / 255.0f, preset.green / 255.0f,
+                      preset.blue / 255.0f, 1.0f};
+    swatch->selected = false;
+    swatch->area = gtk_drawing_area_new();
+    gtk_widget_set_size_request(swatch->area, 26, 26);
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(swatch->area), draw_swatch,
+                                   swatch.get(), nullptr);
+    swatch->button = gtk_button_new();
+    gtk_button_set_child(GTK_BUTTON(swatch->button), swatch->area);
+    gtk_widget_add_css_class(swatch->button, "swatch");
+    gtk_widget_set_tooltip_text(swatch->button, preset.name);
+    gtk_accessible_update_property(GTK_ACCESSIBLE(swatch->button),
+                                   GTK_ACCESSIBLE_PROPERTY_LABEL, preset.name, -1);
+    g_object_set_data(G_OBJECT(swatch->button), "colour", &swatch->colour);
+    g_signal_connect(swatch->button, "clicked",
+                     G_CALLBACK(+[](GtkButton *button, gpointer data) {
+                       static_cast<VictusKeyboardControl *>(data)->choose_colour(
+                           *static_cast<GdkRGBA *>(
+                               g_object_get_data(G_OBJECT(button), "colour")));
+                     }),
+                     this);
+    add_to_flow(swatch->button);
+    swatches.push_back(std::move(swatch));
+  }
+  GtkWidget *more = gtk_button_new_with_label("Other…");
+  gtk_widget_set_tooltip_text(more, "Choose any colour");
+  gtk_widget_set_valign(more, GTK_ALIGN_CENTER);
+  g_signal_connect(more, "clicked", G_CALLBACK(on_choose_color_clicked), this);
+  gtk_box_append(GTK_BOX(colour_row), flow);
+  gtk_box_append(GTK_BOX(colour_row), more);
+  gtk_box_append(GTK_BOX(colour_rows), colour_row);
+
+  colour_label = gtk_label_new("");
+  gtk_label_set_wrap(GTK_LABEL(colour_label), TRUE);
+  gtk_label_set_xalign(GTK_LABEL(colour_label), 0.0f);
+  gtk_widget_add_css_class(colour_label, "status-line");
+  gtk_box_append(GTK_BOX(colour_rows), colour_label);
+  gtk_box_append(GTK_BOX(keyboard_page), colour_rows);
+
+  note = gtk_label_new("");
+  gtk_label_set_wrap(GTK_LABEL(note), TRUE);
+  gtk_label_set_xalign(GTK_LABEL(note), 0.0f);
+  gtk_widget_add_css_class(note, "status-line");
+  gtk_box_append(GTK_BOX(keyboard_page), note);
+}
+
+// --- Talking to the backend -------------------------------------------------
+
+void VictusKeyboardControl::reload() {
+  struct Answers {
+    std::string type, brightness;
+  };
+  auto answers = std::make_shared<Answers>();
+  const unsigned asked = changes;
+
+  socket_client->request(GET_KEYBOARD_TYPE, "", [answers](const std::string &reply) {
+    answers->type = reply;
+  });
+  socket_client->request(GET_KBD_BRIGHTNESS, "", [answers](const std::string &reply) {
+    answers->brightness = reply;
+  });
+  socket_client->request(GET_KBD_EFFECT, "", [this, answers, asked](const std::string &effect) {
+    if (asked != changes || socket_client->link() != BackendLink::Connected)
+      return;
+
+    const bool first = keyboard_type.empty();
+    keyboard_type = is_error(answers->type) ? "SINGLE_ZONE" : answers->type;
+    gtk_widget_set_visible(keyboard_page, keyboard_type != "NONE");
+    if (keyboard_type == "NONE")
+      return;
+
+    if (!is_error(answers->brightness))
+      keyboard_enabled = answers->brightness != "0";
+
+    std::istringstream stream(effect);
+    std::string name;
+    int speed = 0;
+    stream >> name >> speed;
+    const std::string before = current_effect;
+    for (const Style &style : kStyles) {
+      if (name == style.command)
+        current_effect = name;
+    }
+    if (speed >= 1 && speed <= 100)
+      current_effect_speed = speed;
+
+    const bool silent = is_error(answers->brightness) && is_error(effect);
+    if (was_silent && !silent)
+      gtk_widget_remove_css_class(note, "error-text");
+    was_silent = silent;
+    show_state();
+    if (silent)
+      show_error("The keyboard light does not answer", answers->brightness);
+    read_colours(!first && before == current_effect);
+  });
+}
+
+// What the keyboard shows. During an animation that is the frame of the moment:
+// good for starting the preview in step, but not the colour the user chose.
+void VictusKeyboardControl::read_colours(bool was_read_before) {
+  const unsigned asked = changes;
+  const bool animated = current_effect != "STATIC";
+  if (animated && was_read_before)
+    return;
+
+  const int zones = four_zones() && !animated ? kZones : 1;
+  for (int zone = 0; zone < zones; zone++) {
+    const bool by_zone = zones > 1;
+    socket_client->request(
+        by_zone ? GET_KEYBOARD_ZONE_COLOR : GET_KEYBOARD_COLOR,
+        by_zone ? std::to_string(zone) : "",
+        [this, asked, animated, by_zone, zone, zones](const std::string &reply) {
+          if (asked != changes)
+            return;
+
+          GdkRGBA color;
+          if (!parse_rgb_triplet(reply, &color)) {
+            // A light without colours: a plain backlight.
+            rgb_supported = false;
+            show_state();
+            return;
           }
+          rgb_supported = true;
 
-          if (error) g_error_free(error);
-          g_object_unref(cb->dialog);
-          delete cb;
-        },
-        cb);
+          if (!animated) {
+            zone_colors[zone] = color;
+            if (!by_zone)
+              std::fill(zone_colors, zone_colors + kZones, color);
+          } else if (current_effect == "BREATHE") {
+            // Somewhere between dim and full: the same hue at full strength is
+            // the closest guess at the colour that breathes.
+            float top = std::max({color.red, color.green, color.blue});
+            if (top > 0.0f) {
+              for (GdkRGBA &chosen : zone_colors)
+                chosen = {color.red / top, color.green / top, color.blue / top, 1.0f};
+            }
+          } else {
+            preview_phase = rgba_to_hue(color);
+            // GET_KEYBOARD_COLOR reports zone 0, which FLOW paints ahead of the
+            // base phase by its position along the keyboard.
+            if (current_effect == "FLOW") {
+              for (int position = 0; position < kZones; position++) {
+                if (kFlowOrder[position] == 0)
+                  preview_phase -= static_cast<double>(position) / kZones;
+              }
+              preview_phase -= std::floor(preview_phase);
+            }
+          }
+          if (zone == zones - 1)
+            show_state();
+        });
   }
 }
 
-void VictusKeyboardControl::update_keyboard_visual() {
-  gtk_widget_queue_draw(keyboard_visual);
+// Sends one change and reads back what came of it. The controls already show
+// the new state; a refusal is said and then undone by the reading.
+void VictusKeyboardControl::send(ServerCommands type, const std::string &arguments,
+                                 const std::string &failure) {
+  const unsigned change = ++changes;
+  socket_client->request(type, arguments, [this, change, failure](const std::string &reply) {
+    if (change != changes)
+      return;
+    if (reply != "OK") {
+      std::cerr << failure << ": " << reply << std::endl;
+      show_error(failure, reply);
+    }
+    reload();
+  });
 }
 
-GtkWidget *VictusKeyboardControl::get_page() { return keyboard_page; }
+void VictusKeyboardControl::switch_power(bool on) {
+  keyboard_enabled = on;
+  gtk_widget_remove_css_class(note, "error-text");
+  show_state();
+  send(SET_KBD_BRIGHTNESS, on ? "255" : "0",
+       on ? "Could not switch the light on" : "Could not switch the light off");
+}
 
-void VictusKeyboardControl::update_keyboard_state(bool enabled) {
-  std::string command = enabled ? "255" : "0";
-  auto result = socket_client->send_command_async(SET_KBD_BRIGHTNESS, command);
+void VictusKeyboardControl::choose_style(const std::string &effect) {
+  if (speed_timer != 0) {
+    g_source_remove(speed_timer);
+    speed_timer = 0;
+  }
+  current_effect = effect;
+  gtk_widget_remove_css_class(note, "error-text");
+  show_state();
+  send(SET_KBD_EFFECT, effect + " " + std::to_string(current_effect_speed),
+       "Could not change the style");
+}
 
-  if (result.get() != "OK") {
-    std::cerr << "Failed to update keyboard state!" << std::endl;
+void VictusKeyboardControl::choose_colour(const GdkRGBA &colour) {
+  gtk_widget_remove_css_class(note, "error-text");
+  if (four_zones() && selected_zone >= 0) {
+    zone_colors[selected_zone] = colour;
+    show_state();
+    send(SET_KEYBOARD_ZONE_COLOR,
+         std::to_string(selected_zone) + " " + rgb_triplet(colour),
+         "Could not change the colour");
     return;
   }
-
-  update_keyboard_state_from_device();
+  std::fill(zone_colors, zone_colors + kZones, colour);
+  show_state();
+  send(SET_KEYBOARD_COLOR, rgb_triplet(colour), "Could not change the colour");
 }
 
-void VictusKeyboardControl::update_keyboard_state_from_device() {
-  auto keyboard_state = socket_client->send_command_async(GET_KBD_BRIGHTNESS);
-  std::string szkeyboard_state = keyboard_state.get();
-
-  if (szkeyboard_state.find("ERROR") == std::string::npos) {
-    keyboard_enabled = (szkeyboard_state != "0");
-    // The preview draws unlit key caps from keyboard_enabled, so it has to be
-    // repainted when the backlight is switched on or off.
-    if (keyboard_visual != nullptr)
-      gtk_widget_queue_draw(keyboard_visual);
-
-    // Reflect hardware state without the switch echoing it straight back.
-    if (power_switch != nullptr) {
-      g_signal_handlers_block_by_func(
-          power_switch, (gpointer)G_CALLBACK(on_power_switched), this);
-      gtk_switch_set_active(GTK_SWITCH(power_switch), keyboard_enabled);
-      g_signal_handlers_unblock_by_func(
-          power_switch, (gpointer)G_CALLBACK(on_power_switched), this);
-    }
-
-    if (current_state_label)
-      gtk_label_set_text(
-          current_state_label,
-          ("Current State: " +
-           (keyboard_enabled ? std::string("ON") : std::string("OFF")))
-              .c_str());
-  } else {
-    std::cerr << "Failed to get current keyboard state!" << std::endl;
-  }
+void VictusKeyboardControl::choose_zone(int zone) {
+  selected_zone = zone;
+  show_state();
 }
 
-void VictusKeyboardControl::update_keyboard_color(const GdkRGBA &color) {
-  // auto color_string = gdk_rgba_to_string(&color);
-  auto value = std::to_string((int)(color.red * 255)) + " " +
-               std::to_string((int)(color.green * 255)) + " " +
-               std::to_string((int)(color.blue * 255));
-  auto color_state =
-      socket_client->send_command_async(SET_KEYBOARD_COLOR, value);
-  std::string result = color_state.get();
+void VictusKeyboardControl::on_speed_changed(GtkRange *range, gpointer data) {
+  VictusKeyboardControl *self = static_cast<VictusKeyboardControl *>(data);
+  if (self->syncing)
+    return;
 
-  if (result != "OK")
-    std::cerr << "Failed to update keyboard color!: " << result << std::endl;
-  else
-    update_current_color_label(this);
+  // The preview follows at once, the keyboard when the slider rests.
+  self->current_effect_speed = static_cast<int>(gtk_range_get_value(range));
+  self->changes++;
+  if (self->speed_timer != 0)
+    g_source_remove(self->speed_timer);
+  self->speed_timer = g_timeout_add(kSliderRestMs, [](gpointer data) -> gboolean {
+    auto *self = static_cast<VictusKeyboardControl *>(data);
+    self->speed_timer = 0;
+    self->choose_style(self->current_effect);
+    return G_SOURCE_REMOVE;
+  }, self);
 }
 
 void VictusKeyboardControl::on_choose_color_clicked(GtkWidget *widget,
@@ -533,396 +688,226 @@ void VictusKeyboardControl::on_choose_color_clicked(GtkWidget *widget,
   GtkWindow *toplevel = GTK_WINDOW(gtk_widget_get_root(widget));
 
   GtkColorDialog *dialog = gtk_color_dialog_new();
-  gtk_color_dialog_set_title(dialog, "Choose Keyboard Color");
+  gtk_color_dialog_set_title(dialog, "Keyboard colour");
   gtk_color_dialog_set_modal(dialog, TRUE);
   gtk_color_dialog_set_with_alpha(dialog, FALSE);
 
-  struct CB { VictusKeyboardControl *self; GtkColorDialog *dialog; GtkWidget *button; };
-  auto *cb = new CB{self, dialog, widget};
-
   gtk_color_dialog_choose_rgba(
-      dialog, toplevel, &self->current_single_color, nullptr,
+      dialog, toplevel, &self->zone_colors[std::max(0, self->selected_zone)],
+      nullptr,
       [](GObject *source, GAsyncResult *result, gpointer user_data) {
-        auto *cb = static_cast<CB *>(user_data);
         GError *error = nullptr;
         GdkRGBA *color = gtk_color_dialog_choose_rgba_finish(
             GTK_COLOR_DIALOG(source), result, &error);
-
         if (color) {
-          cb->self->current_single_color = *color;
-          // Update button label to show chosen hex color
-          char hex[8];
-          g_snprintf(hex, sizeof(hex), "#%02X%02X%02X",
-                     (int)(color->red * 255),
-                     (int)(color->green * 255),
-                     (int)(color->blue * 255));
-          gtk_button_set_label(GTK_BUTTON(cb->button), hex);
-          // Applied on selection - the app has no Apply step.
-          cb->self->update_keyboard_color(cb->self->current_single_color);
-          cb->self->update_keyboard_visual();
+          static_cast<VictusKeyboardControl *>(user_data)->choose_colour(*color);
           gdk_rgba_free(color);
         } else if (error && error->code != GTK_DIALOG_ERROR_DISMISSED) {
           std::cerr << "Color dialog error: " << error->message << std::endl;
         }
-
-        if (error) g_error_free(error);
-        g_object_unref(cb->dialog);
-        delete cb;
+        g_clear_error(&error);
       },
-      cb);
+      self);
+  g_object_unref(dialog);
 }
 
-void VictusKeyboardControl::update_current_color_label(gpointer data) {
-  VictusKeyboardControl *self = static_cast<VictusKeyboardControl *>(data);
+// --- Showing the state ------------------------------------------------------
 
-  if (self->keyboard_type == "FOUR_ZONE") {
-    std::string label = "Zones";
+// Puts every control in step with the state. Nothing here talks back to the
+// backend, and controls that would do nothing are not there at all.
+void VictusKeyboardControl::show_state() {
+  const bool solid = current_effect == "STATIC";
 
-    for (int i = 0; i < kFourZoneCount; i++) {
-      auto zone_color = self->socket_client->send_command_async(
-          GET_KEYBOARD_ZONE_COLOR, std::to_string(i));
-      label += "   " + std::to_string(i + 1) + ": " + zone_color.get();
-    }
+  syncing = true;
+  gtk_switch_set_active(GTK_SWITCH(power_switch), keyboard_enabled);
+  for (int i = 0; i < 4; i++)
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(style_buttons[i]),
+                                 current_effect == kStyles[i].command);
+  gtk_range_set_value(GTK_RANGE(speed_scale), current_effect_speed);
+  for (int i = 0; i <= kZones; i++)
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(zone_buttons[i]),
+                                 selected_zone == kZoneChoices[i].index);
+  syncing = false;
 
-    gtk_label_set_text(self->current_color_label, label.c_str());
-    return;
+  gtk_label_set_text(GTK_LABEL(power_label), keyboard_enabled ? "On" : "Off");
+  gtk_widget_set_visible(style_row, rgb_supported);
+  // FLOW needs zones for the colour to travel across.
+  gtk_widget_set_visible(style_buttons[3], four_zones());
+  gtk_widget_set_visible(speed_row, rgb_supported && !solid);
+  gtk_widget_set_visible(colour_rows, rgb_supported && solid);
+  gtk_widget_set_visible(zone_row, four_zones());
+
+  if (!gtk_widget_has_css_class(note, "error-text")) {
+    std::string text;
+    if (!rgb_supported)
+      text = "This keyboard's light has no colours, so it can only be switched on and off.";
+    else if (!keyboard_enabled)
+      text = solid && four_zones() ? "The light is off. Choosing a colour switches it on."
+                                   : "The light is off. Changes show when you switch it on.";
+    else
+      for (const Style &style : kStyles)
+        if (current_effect == style.command)
+          text = style.description;
+    gtk_label_set_text(GTK_LABEL(note), text.c_str());
+    gtk_widget_set_visible(note, !text.empty());
   }
 
-  auto current_color =
-      self->socket_client->send_command_async(GET_KEYBOARD_COLOR);
-  std::string szcurrent_color = current_color.get();
-
-  gtk_label_set_text(self->current_color_label,
-                     ("RGB " + szcurrent_color).c_str());
+  show_colour();
+  update_preview();
 }
 
-// ---------------------------------------------------------------------------
-// Animated lighting effects
-//
-// The backend owns the animation and drives the real keyboard. The controls
-// here select the effect and its speed, and run a matching animation on the
-// drawn keyboard so the preview shows what the hardware is doing without
-// polling the backend every frame.
-// ---------------------------------------------------------------------------
+void VictusKeyboardControl::show_colour() {
+  bool uniform = true;
+  for (const GdkRGBA &color : zone_colors)
+    uniform = uniform && same_colour(color, zone_colors[0]);
+
+  const bool one = !four_zones() || selected_zone >= 0 || uniform;
+  const GdkRGBA &chosen = zone_colors[std::max(0, selected_zone)];
+  for (auto &swatch : swatches) {
+    const bool selected = one && same_colour(swatch->colour, chosen);
+    if (swatch->selected != selected) {
+      swatch->selected = selected;
+      gtk_widget_queue_draw(swatch->area);
+    }
+  }
+
+  std::string text;
+  if (!four_zones() || uniform) {
+    text = colour_name(zone_colors[0]);
+  } else {
+    for (const Zone &zone : kZoneChoices) {
+      if (zone.index >= 0)
+        text += (text.empty() ? "" : "   ") + std::string(zone.label) + ": " +
+                colour_name(zone_colors[zone.index]);
+    }
+  }
+  gtk_label_set_text(GTK_LABEL(colour_label), ("Now: " + text).c_str());
+}
+
+void VictusKeyboardControl::show_error(const std::string &what,
+                                       const std::string &reply) {
+  size_t start = reply.find_first_not_of(" ", reply.find(':') + 1);
+  std::string detail = start == std::string::npos ? reply : reply.substr(start);
+  gtk_label_set_text(GTK_LABEL(note), (what + " (" + detail + ").").c_str());
+  gtk_widget_add_css_class(note, "error-text");
+  gtk_widget_set_visible(note, TRUE);
+}
+
+// --- The drawn keyboard -----------------------------------------------------
 
 namespace {
 
-// Cycle period at the slowest and fastest speed. Kept in step with the same
-// constants in backend/src/effects.cpp so the preview runs at the rate the
-// keyboard actually animates.
-constexpr double kSlowestPeriodSec = 24.0;
-constexpr double kFastestPeriodSec = 1.2;
-constexpr int kPreviewFrameMs = 33;
-
-// Zones left to right: far left, WASD, middle, right — the path the colour
-// travels along in FLOW.
-constexpr int kFlowOrder[kFourZoneCount] = {2, 3, 1, 0};
-
-double effect_phase_step_per_second(int speed) {
-  double clamped = speed < 1 ? 1 : (speed > 100 ? 100 : speed);
-  double t = (clamped - 1.0) / 99.0;
-  return 1.0 / (kSlowestPeriodSec + t * (kFastestPeriodSec - kSlowestPeriodSec));
-}
-
-GdkRGBA hsv_to_rgba(double hue, double saturation, double value) {
-  hue -= std::floor(hue);
-
-  double sector = hue * 6.0;
-  int index = static_cast<int>(sector) % 6;
-  double fraction = sector - std::floor(sector);
-
-  double p = value * (1.0 - saturation);
-  double q = value * (1.0 - saturation * fraction);
-  double t = value * (1.0 - saturation * (1.0 - fraction));
-
-  GdkRGBA rgba = {0.0f, 0.0f, 0.0f, 1.0f};
-  switch (index) {
-  case 0: rgba.red = value; rgba.green = t;     rgba.blue = p;     break;
-  case 1: rgba.red = q;     rgba.green = value; rgba.blue = p;     break;
-  case 2: rgba.red = p;     rgba.green = value; rgba.blue = t;     break;
-  case 3: rgba.red = p;     rgba.green = q;     rgba.blue = value; break;
-  case 4: rgba.red = t;     rgba.green = p;     rgba.blue = value; break;
-  default: rgba.red = value; rgba.green = p;    rgba.blue = q;     break;
-  }
-  return rgba;
-}
-
-// Inverse of hsv_to_rgba for fully saturated colours: recovers the position in
-// the hue cycle, so the preview can be started in step with the keyboard.
-double rgba_to_hue(const GdkRGBA &color) {
-  double r = color.red, g = color.green, b = color.blue;
-  double max = std::max({r, g, b});
-  double min = std::min({r, g, b});
-  double delta = max - min;
-
-  if (delta <= 0.0)
-    return 0.0;
-
-  double hue;
-  if (max == r)
-    hue = (g - b) / delta;
-  else if (max == g)
-    hue = 2.0 + (b - r) / delta;
-  else
-    hue = 4.0 + (r - g) / delta;
-
-  hue /= 6.0;
-  return hue - std::floor(hue);
+// Where the deck sits in the widget: centred, and smaller in a narrow window.
+double deck_transform(double width, double height, double *x, double *y) {
+  double scale = std::min({1.0, width / kDeckWidth, height / kDeckHeight});
+  *x = (width - kDeckWidth * scale) / 2.0;
+  *y = (height - kDeckHeight * scale) / 2.0;
+  return scale;
 }
 
 } // namespace
 
-void VictusKeyboardControl::build_effect_controls() {
-  // FLOW needs zones for the colour to travel across, so it is only offered on
-  // four-zone boards rather than shown as an option that degrades to RAINBOW.
-  const bool has_zones = (keyboard_type == "FOUR_ZONE");
-  style_count = has_zones ? 4 : 3;
+// The zone under the pointer, -1 outside the keys and wherever zones do not
+// exist or cannot be coloured now.
+int VictusKeyboardControl::zone_at(double x, double y) const {
+  if (!four_zones() || current_effect != "STATIC")
+    return -1;
 
-  static const char *const kStyleLabels[4] = {"Solid", "Rainbow", "Breathe",
-                                              "Flow"};
-
-  // A segmented control: grouped toggle buttons, which are drawn entirely by
-  // this app's stylesheet. Radio indicators are painted by the desktop theme
-  // and came out as mismatched boxes on some of them.
-  GtkWidget *style_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-  GtkWidget *style_label = make_field_label("STYLE");
-  gtk_widget_add_css_class(style_label, "row-label");
-  gtk_box_append(GTK_BOX(style_row), style_label);
-
-  GtkWidget *segments = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
-  gtk_box_set_homogeneous(GTK_BOX(segments), TRUE);
-  gtk_widget_set_hexpand(segments, TRUE);
-  gtk_widget_add_css_class(segments, "segmented");
-
-  GtkWidget *first = nullptr;
-  for (int i = 0; i < style_count; i++) {
-    style_radios[i] = gtk_toggle_button_new_with_label(kStyleLabels[i]);
-    gtk_widget_set_hexpand(style_radios[i], TRUE);
-
-    // Grouping toggle buttons is what gives them radio behaviour in GTK4.
-    if (first == nullptr) {
-      first = style_radios[i];
-      gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(style_radios[i]), TRUE);
-    } else {
-      gtk_toggle_button_set_group(GTK_TOGGLE_BUTTON(style_radios[i]),
-                                  GTK_TOGGLE_BUTTON(first));
-    }
-
-    g_signal_connect(style_radios[i], "toggled",
-                     G_CALLBACK(on_style_toggled), this);
-    gtk_box_append(GTK_BOX(segments), style_radios[i]);
-  }
-  for (int i = style_count; i < 4; i++)
-    style_radios[i] = nullptr;
-
-  gtk_box_append(GTK_BOX(style_row), segments);
-  gtk_box_append(GTK_BOX(keyboard_page), style_row);
-
-  // Speed sits directly under the style choice, since it only qualifies the
-  // animated styles.
-  effect_speed_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-  GtkWidget *speed_label = make_field_label("SPEED");
-  gtk_widget_add_css_class(speed_label, "row-label");
-  gtk_box_append(GTK_BOX(effect_speed_row), speed_label);
-
-  effect_speed_scale =
-      gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 1, 100, 1);
-  gtk_range_set_value(GTK_RANGE(effect_speed_scale), current_effect_speed);
-  gtk_scale_set_draw_value(GTK_SCALE(effect_speed_scale), TRUE);
-  // Beside the rail, not above it, where it sat on top of the knob.
-  gtk_scale_set_value_pos(GTK_SCALE(effect_speed_scale), GTK_POS_RIGHT);
-  gtk_widget_set_hexpand(effect_speed_scale, TRUE);
-  g_signal_connect(effect_speed_scale, "value-changed",
-                   G_CALLBACK(on_effect_speed_changed), this);
-  gtk_box_append(GTK_BOX(effect_speed_row), effect_speed_scale);
-  gtk_box_append(GTK_BOX(keyboard_page), effect_speed_row);
-
-  // Colour only means anything for SOLID.
-  colour_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-  GtkWidget *colour_label = make_field_label("COLOUR");
-  gtk_widget_add_css_class(colour_label, "row-label");
-  gtk_box_append(GTK_BOX(colour_row), colour_label);
-
-  color_button = gtk_button_new_with_label("Choose Colour…");
-  gtk_widget_set_hexpand(color_button, TRUE);
-  g_signal_connect(color_button, "clicked",
-                   G_CALLBACK(on_choose_color_clicked), this);
-  gtk_box_append(GTK_BOX(colour_row), color_button);
-  gtk_box_append(GTK_BOX(keyboard_page), colour_row);
-
-  update_control_visibility();
+  double origin_x, origin_y;
+  double scale = deck_transform(gtk_widget_get_width(keyboard_visual),
+                                gtk_widget_get_height(keyboard_visual),
+                                &origin_x, &origin_y);
+  int col = static_cast<int>(std::floor(((x - origin_x) / scale - kDeckPadding) / (kKeySize + kKeySpacing)));
+  int row = static_cast<int>(std::floor(((y - origin_y) / scale - kDeckPadding) / (kKeySize + kKeySpacing)));
+  if (row < 0 || row >= kKeyboardRows || col < 0 || col >= kKeyboardColumns)
+    return -1;
+  return get_zone_at_position(row, col);
 }
 
-void VictusKeyboardControl::update_control_visibility() {
-  const bool solid = (current_effect == "STATIC");
-  if (colour_row != nullptr)
-    gtk_widget_set_visible(colour_row, solid);
-  if (effect_speed_row != nullptr)
-    gtk_widget_set_visible(effect_speed_row, !solid);
-}
-
-void VictusKeyboardControl::on_style_toggled(GtkToggleButton *button,
-                                             gpointer data) {
+void VictusKeyboardControl::draw_keyboard_visual(GtkDrawingArea *, cairo_t *cr,
+                                                 int width, int height,
+                                                 gpointer data) {
   VictusKeyboardControl *self = static_cast<VictusKeyboardControl *>(data);
 
-  // "toggled" fires for the button being switched off as well; only act on the
-  // one that is now active.
-  if (!gtk_toggle_button_get_active(button))
-    return;
+  double origin_x, origin_y;
+  double scale = deck_transform(width, height, &origin_x, &origin_y);
+  cairo_translate(cr, origin_x, origin_y);
+  cairo_scale(cr, scale, scale);
 
-  static const char *const kStyleCommands[4] = {"STATIC", "RAINBOW", "BREATHE",
-                                                "FLOW"};
-  for (int i = 0; i < self->style_count; i++) {
-    if (self->style_radios[i] == GTK_WIDGET(button)) {
-      self->current_effect = kStyleCommands[i];
-      break;
-    }
-  }
+  // Chassis the keys sit in, so the panel reads as a laptop deck rather than
+  // squares floating on the window background.
+  cairo_set_source_rgb(cr, 0.043, 0.055, 0.075);
+  rounded_rect(cr, 0.5, 0.5, kDeckWidth - 1, kDeckHeight - 1, 8.0);
+  cairo_fill_preserve(cr);
+  cairo_set_source_rgb(cr, 0.14, 0.19, 0.25);
+  cairo_set_line_width(cr, 1.0);
+  cairo_stroke(cr);
 
-  self->update_control_visibility();
-  self->apply_current_effect();
-}
+  const bool choosing = self->four_zones() && self->current_effect == "STATIC";
+  for (int row = 0; row < kKeyboardRows; row++) {
+    for (int col = 0; col < kKeyboardColumns; col++) {
+      const double x = kDeckPadding + col * (kKeySize + kKeySpacing);
+      const double y = kDeckPadding + row * (kKeySize + kKeySpacing);
+      const int zone = self->four_zones() ? get_zone_at_position(row, col) : 0;
 
-void VictusKeyboardControl::on_power_switched(GObject *sw,
-                                              GParamSpec * /*pspec*/,
-                                              gpointer data) {
-  VictusKeyboardControl *self = static_cast<VictusKeyboardControl *>(data);
-  self->update_keyboard_state(gtk_switch_get_active(GTK_SWITCH(sw)));
-}
+      draw_key(cr, x, y, kKeySize, kKeySize, self->shown_colors[zone],
+               self->keyboard_enabled);
 
-void VictusKeyboardControl::refresh_effect_from_device() {
-  if (style_radios[0] == nullptr)
-    return;
-
-  auto effect_future = socket_client->send_command_async(GET_KBD_EFFECT);
-  std::string reply = effect_future.get();
-  if (reply.find("ERROR") != std::string::npos)
-    return;
-
-  std::istringstream stream(reply);
-  std::string name;
-  int speed = current_effect_speed;
-  stream >> name >> speed;
-
-  static const char *const kStyleCommands[4] = {"STATIC", "RAINBOW", "BREATHE",
-                                                "FLOW"};
-  int index = 0;
-  for (int i = 0; i < style_count; i++) {
-    if (name == kStyleCommands[i]) {
-      index = i;
-      break;
-    }
-  }
-
-  current_effect = kStyleCommands[index];
-  current_effect_speed = (speed < 1 || speed > 100) ? 50 : speed;
-
-  // Reflect the backend's state without echoing it straight back at it.
-  g_signal_handlers_block_by_func(
-      style_radios[index], (gpointer)G_CALLBACK(on_style_toggled), this);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(style_radios[index]), TRUE);
-  g_signal_handlers_unblock_by_func(
-      style_radios[index], (gpointer)G_CALLBACK(on_style_toggled), this);
-
-  g_signal_handlers_block_by_func(
-      effect_speed_scale, (gpointer)G_CALLBACK(on_effect_speed_changed), this);
-  gtk_range_set_value(GTK_RANGE(effect_speed_scale), current_effect_speed);
-  g_signal_handlers_unblock_by_func(
-      effect_speed_scale, (gpointer)G_CALLBACK(on_effect_speed_changed), this);
-
-  update_control_visibility();
-  if (current_effect != "STATIC")
-    start_preview_animation();
-}
-
-void VictusKeyboardControl::apply_current_effect() {
-  std::string argument =
-      current_effect + " " + std::to_string(current_effect_speed);
-  auto result_future =
-      socket_client->send_command_async(SET_KBD_EFFECT, argument);
-  std::string result = result_future.get();
-
-  if (result.find("ERROR") != std::string::npos) {
-    std::cerr << "Failed to set keyboard effect: " << result << std::endl;
-    return;
-  }
-
-  bool animating = current_effect != "STATIC";
-  update_control_visibility();
-
-  if (animating) {
-    start_preview_animation();
-  } else {
-    stop_preview_animation();
-    // Fall back to whatever colours the keyboard settled on. Without re-reading
-    // them the preview keeps the colour it was constructed with (white) while
-    // the hardware sits on the last animated frame. On four-zone boards each
-    // zone keeps its own last frame, so read them all rather than copying
-    // zone 0 across the preview.
-    if (keyboard_type == "FOUR_ZONE") {
-      for (int zone = 0; zone < kFourZoneCount; zone++) {
-        auto zone_future = socket_client->send_command_async(
-            GET_KEYBOARD_ZONE_COLOR, std::to_string(zone));
-        GdkRGBA settled;
-        if (parse_rgb_triplet(zone_future.get(), &settled))
-          zone_colors[zone] = settled;
-      }
-      current_single_color = zone_colors[0];
-    } else {
-      auto colour_future = socket_client->send_command_async(GET_KEYBOARD_COLOR);
-      GdkRGBA settled;
-      if (parse_rgb_triplet(colour_future.get(), &settled)) {
-        current_single_color = settled;
-        for (int zone = 0; zone < kFourZoneCount; zone++)
-          zone_colors[zone] = settled;
-      }
-    }
-    update_keyboard_state_from_device();
-    update_current_color_label(this);
-    gtk_widget_queue_draw(keyboard_visual);
-  }
-}
-
-void VictusKeyboardControl::start_preview_animation() {
-  if (preview_tick_id != 0)
-    return;
-
-  // The hue cycles map phase directly onto colour, so reading back what the
-  // keyboard is showing puts the preview at the same point in the cycle rather
-  // than starting from an arbitrary one. BREATHE's phase is a brightness ramp,
-  // not a hue, so there is nothing to recover for it.
-  if (current_effect == "RAINBOW" || current_effect == "FLOW") {
-    auto color_future = socket_client->send_command_async(GET_KEYBOARD_COLOR);
-    GdkRGBA shown;
-    if (parse_rgb_triplet(color_future.get(), &shown)) {
-      preview_phase = rgba_to_hue(shown);
-
-      // GET_KEYBOARD_COLOR reports zone 0, which FLOW paints ahead of the
-      // base phase by its position along the keyboard. Take that offset back
-      // out, or the preview would apply it a second time and run half a
-      // cycle away from the hardware.
-      if (current_effect == "FLOW" && keyboard_type == "FOUR_ZONE") {
-        for (int position = 0; position < kFourZoneCount; position++) {
-          if (kFlowOrder[position] == 0) {
-            preview_phase -= static_cast<double>(position) / kFourZoneCount;
-            break;
-          }
-        }
-        preview_phase -= std::floor(preview_phase);
+      // Outline the zone a colour would go to, and more faintly the one under
+      // the pointer.
+      if (choosing && (zone == self->selected_zone || zone == self->hovered_zone)) {
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, zone == self->selected_zone ? 1.0 : 0.55);
+        cairo_set_line_width(cr, 2.0);
+        rounded_rect(cr, x - 1.5, y - 1.5, kKeySize + 3, kKeySize + 3, 5.0);
+        cairo_stroke(cr);
       }
     }
   }
-
-  preview_last_frame_us = g_get_monotonic_time();
-  preview_tick_id = g_timeout_add(kPreviewFrameMs, on_preview_tick, this);
 }
 
-void VictusKeyboardControl::stop_preview_animation() {
-  if (preview_tick_id == 0)
-    return;
+void VictusKeyboardControl::draw_swatch(GtkDrawingArea *, cairo_t *cr, int width,
+                                        int height, gpointer data) {
+  const Swatch *swatch = static_cast<const Swatch *>(data);
+  const GdkRGBA &c = swatch->colour;
+  const double cx = width / 2.0, cy = height / 2.0;
 
-  g_source_remove(preview_tick_id);
-  preview_tick_id = 0;
+  cairo_set_source_rgb(cr, c.red, c.green, c.blue);
+  cairo_arc(cr, cx, cy, std::min(width, height) / 2.0 - 1.0, 0, 2 * G_PI);
+  cairo_fill_preserve(cr);
+  cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.35);
+  cairo_set_line_width(cr, 1.0);
+  cairo_stroke(cr);
+
+  if (swatch->selected) {
+    // A tick, so the choice does not depend on telling colours apart.
+    const double luminance = 0.299 * c.red + 0.587 * c.green + 0.114 * c.blue;
+    const double ink = luminance > 0.45 ? 0.0 : 1.0;
+    cairo_set_source_rgb(cr, ink, ink, ink);
+    cairo_set_line_width(cr, 2.5);
+    cairo_move_to(cr, cx - 5.5, cy + 0.5);
+    cairo_line_to(cr, cx - 1.5, cy + 4.5);
+    cairo_line_to(cr, cx + 5.5, cy - 4.0);
+    cairo_stroke(cr);
+  }
+}
+
+// The backend owns the animation and drives the real keyboard. This runs a
+// matching one on the drawn keyboard, so the preview shows what the hardware is
+// doing without polling the backend every frame.
+void VictusKeyboardControl::update_preview() {
+  const bool animate = keyboard_enabled && rgb_supported && current_effect != "STATIC";
+  if (animate && preview_tick_id == 0) {
+    preview_last_frame_us = g_get_monotonic_time();
+    preview_tick_id = g_timeout_add(33, on_preview_tick, this);
+  } else if (!animate && preview_tick_id != 0) {
+    g_source_remove(preview_tick_id);
+    preview_tick_id = 0;
+  }
+  if (!animate) {
+    for (int zone = 0; zone < kZones; zone++)
+      shown_colors[zone] = rgb_supported ? zone_colors[zone] : GdkRGBA{1.0f, 1.0f, 1.0f, 1.0f};
+  }
+  gtk_widget_queue_draw(keyboard_visual);
 }
 
 gboolean VictusKeyboardControl::on_preview_tick(gpointer data) {
@@ -931,67 +916,25 @@ gboolean VictusKeyboardControl::on_preview_tick(gpointer data) {
   gint64 now_us = g_get_monotonic_time();
   double elapsed = (now_us - self->preview_last_frame_us) / 1000000.0;
   self->preview_last_frame_us = now_us;
-
-  self->preview_phase +=
-      elapsed * effect_phase_step_per_second(self->current_effect_speed);
+  self->preview_phase += elapsed / effect_period(self->current_effect_speed);
   self->preview_phase -= std::floor(self->preview_phase);
-
-  // While the backlight is off the drawn keyboard shows its off state; there is
-  // nothing to preview until it is switched back on.
-  if (!self->keyboard_enabled)
-    return G_SOURCE_CONTINUE;
-
-  double phase = self->preview_phase;
+  const double phase = self->preview_phase;
 
   if (self->current_effect == "BREATHE") {
-    double level = 0.15 + 0.85 * (0.5 - 0.5 * std::cos(2.0 * M_PI * phase));
-    GdkRGBA base = self->current_single_color;
-    GdkRGBA faded = {static_cast<float>(base.red * level),
-                     static_cast<float>(base.green * level),
-                     static_cast<float>(base.blue * level), 1.0f};
-    for (int zone = 0; zone < kFourZoneCount; zone++)
-      self->zone_colors[zone] = faded;
-    if (self->keyboard_type != "FOUR_ZONE")
-      self->current_single_color = faded;
-  } else if (self->current_effect == "FLOW" &&
-             self->keyboard_type == "FOUR_ZONE") {
-    for (int position = 0; position < kFourZoneCount; position++) {
-      double zone_phase = phase + static_cast<double>(position) / kFourZoneCount;
-      self->zone_colors[kFlowOrder[position]] = hsv_to_rgba(zone_phase, 1.0, 1.0);
-    }
+    const float level = static_cast<float>(
+        0.15 + 0.85 * (0.5 - 0.5 * std::cos(2.0 * M_PI * phase)));
+    const GdkRGBA &base = self->zone_colors[0];
+    std::fill(self->shown_colors, self->shown_colors + kZones,
+              GdkRGBA{base.red * level, base.green * level, base.blue * level, 1.0f});
+  } else if (self->current_effect == "FLOW" && self->four_zones()) {
+    for (int position = 0; position < kZones; position++)
+      self->shown_colors[kFlowOrder[position]] =
+          hsv_to_rgba(phase + static_cast<double>(position) / kZones, 1.0, 1.0);
   } else {
-    GdkRGBA color = hsv_to_rgba(phase, 1.0, 1.0);
-    for (int zone = 0; zone < kFourZoneCount; zone++)
-      self->zone_colors[zone] = color;
-    self->current_single_color = color;
-  }
-
-  // The readout would otherwise show whatever colour was set when the effect
-  // started, which reads as a bug next to an animating keyboard. Take it from
-  // the frame just drawn rather than asking the backend 30 times a second.
-  if (self->current_color_label != nullptr) {
-    const GdkRGBA &shown = (self->keyboard_type == "FOUR_ZONE")
-                               ? self->zone_colors[0]
-                               : self->current_single_color;
-    char buffer[64];
-    g_snprintf(buffer, sizeof(buffer), "RGB %d %d %d",
-               static_cast<int>(shown.red * 255.0 + 0.5),
-               static_cast<int>(shown.green * 255.0 + 0.5),
-               static_cast<int>(shown.blue * 255.0 + 0.5));
-    gtk_label_set_text(self->current_color_label, buffer);
+    std::fill(self->shown_colors, self->shown_colors + kZones,
+              hsv_to_rgba(phase, 1.0, 1.0));
   }
 
   gtk_widget_queue_draw(self->keyboard_visual);
   return G_SOURCE_CONTINUE;
-}
-
-void VictusKeyboardControl::on_effect_speed_changed(GtkRange *range,
-                                                    gpointer data) {
-  VictusKeyboardControl *self = static_cast<VictusKeyboardControl *>(data);
-
-  self->current_effect_speed = static_cast<int>(gtk_range_get_value(range));
-  if (self->current_effect == "STATIC")
-    return;
-
-  self->apply_current_effect();
 }

@@ -1,13 +1,11 @@
-#include <sys/stat.h>
-#include <fstream>
 #include <iostream>
-#include <vector>
 #include <string>
 #include <memory>
 #include <gtk/gtk.h>
 #include "keyboard.hpp"
 #include "fan.hpp"
 #include "about.hpp"
+#include "problem.hpp"
 #include "socket.hpp"
 #include "style.hpp"
 
@@ -15,6 +13,7 @@ class VictusControl
 {
 public:
 	GtkWidget *window;
+	GtkWidget *pages;
 	GtkWidget *dashboard;
 	GtkWidget *menu_button;
 	GtkWidget *menu;
@@ -23,6 +22,8 @@ public:
 	std::unique_ptr<VictusFanControl> fan_control;
 	std::unique_ptr<VictusKeyboardControl> keyboard_control;
 	VictusAbout about;
+	VictusProblem problem;
+	BackendLink shown_link = BackendLink::Unknown;
 
 	explicit VictusControl(GtkApplication *application)
 	{
@@ -50,14 +51,40 @@ public:
 		gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller),
 			GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
 		gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroller), dashboard);
-		gtk_window_set_child(GTK_WINDOW(window), scroller);
+
+		// Either the cards or what is in the way of showing them, never cards
+		// full of blanks. The first page is what a slow backend leaves on show.
+		pages = gtk_stack_new();
+		GtkWidget *waiting = gtk_label_new("Connecting to the background service…");
+		gtk_widget_add_css_class(waiting, "status-line");
+		gtk_stack_add_named(GTK_STACK(pages), waiting, "waiting");
+		gtk_stack_add_named(GTK_STACK(pages), scroller, "cards");
+		gtk_stack_add_named(GTK_STACK(pages), problem.get_page(), "problem");
+		gtk_window_set_child(GTK_WINDOW(window), pages);
+		// Kept until the destructor: a timer may still fire between the window
+		// closing and this object going away.
+		g_object_ref(pages);
 
 		add_cards();
 		add_menu();
+
+		fan_control->on_link = [this](BackendLink link) { show_link(link); };
+		fan_control->on_ready = [this] {
+			shown_link = BackendLink::Connected;
+			gtk_stack_set_visible_child_name(GTK_STACK(pages), "cards");
+		};
+		reload();
+		// The panel applet may have changed something in the meantime.
+		g_signal_connect(window, "notify::is-active", G_CALLBACK(+[](GtkWindow *window, GParamSpec *, gpointer user_data) {
+			VictusControl *self = static_cast<VictusControl *>(user_data);
+			if (gtk_window_is_active(window) && self->shown_link == BackendLink::Connected)
+				self->reload();
+		}), this);
 	}
 
 	~VictusControl()
 	{
+		g_object_unref(pages);
 	}
 
 	void add_cards()
@@ -68,13 +95,31 @@ public:
 		gtk_widget_add_css_class(keyboard_page, "victus-card");
 		gtk_widget_add_css_class(fan_page, "victus-card");
 
-		gtk_box_append(GTK_BOX(dashboard), keyboard_page);
+		// Cooling first: "is it getting too hot" is what the window is opened
+		// for most, and the answer is at the top of that card.
 		gtk_box_append(GTK_BOX(dashboard), fan_page);
+		gtk_box_append(GTK_BOX(dashboard), keyboard_page);
+	}
 
-		// Nothing to light up on boards without a backlight, so the card would
-		// only offer controls that cannot do anything.
-		if (!keyboard_control->backlight_supported())
-			gtk_widget_set_visible(keyboard_page, FALSE);
+	void reload()
+	{
+		fan_control->reload();
+		keyboard_control->reload();
+	}
+
+	// The readings are asked for every two seconds, so this also notices a
+	// backend that comes back, and everything is read anew then.
+	void show_link(BackendLink link)
+	{
+		if (link == shown_link)
+			return;
+		shown_link = link;
+		if (link == BackendLink::Connected) {
+			reload();
+			return;
+		}
+		problem.show(link);
+		gtk_stack_set_visible_child_name(GTK_STACK(pages), "problem");
 	}
 
 	void add_menu()
@@ -87,6 +132,7 @@ public:
 
 		menu_button = gtk_menu_button_new();
 		gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(menu_button), "open-menu-symbolic");
+		gtk_widget_set_tooltip_text(menu_button, "Menu");
 		gtk_header_bar_pack_end(GTK_HEADER_BAR(header_bar), menu_button);
 
 		menu = gtk_popover_new();
