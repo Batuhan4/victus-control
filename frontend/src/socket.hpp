@@ -11,10 +11,15 @@
 #include <thread>
 #include <unordered_map>
 
+#ifndef VICTUS_SOCKET_PATH
+#define VICTUS_SOCKET_PATH "/run/victus-control/victus_backend.sock"
+#endif
+
 enum ServerCommands
 {
   GET_FAN_SPEED,
-  SET_FAN_SPEED,
+  SET_FAN_SPEEDS,
+  GET_FAN_SPEEDS_RESULT,
   SET_FAN_MODE,
   GET_FAN_MODE,
   GET_FAN_TARGET_SUPPORT,
@@ -27,6 +32,7 @@ enum ServerCommands
   SET_KBD_BRIGHTNESS,
   GET_KBD_EFFECT,
   SET_KBD_EFFECT,
+  GET_KBD_EFFECT_COLOR,
   GET_KEYBOARD_TYPE,
   GET_CPU_TEMP,
   GET_GPU_TEMP,
@@ -75,7 +81,8 @@ private:
   };
 
   void work(std::weak_ptr<bool> still_alive);
-  std::string send_command(const std::string &command);
+  std::string deliver(const std::string &line);
+  std::string send_command(const std::string &command, bool may_reconnect = true);
   bool connect_to_server();
   void close_socket();
 

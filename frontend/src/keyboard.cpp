@@ -290,8 +290,11 @@ VictusKeyboardControl::VictusKeyboardControl(
 VictusKeyboardControl::~VictusKeyboardControl() {
   if (preview_tick_id != 0)
     g_source_remove(preview_tick_id);
-  if (speed_timer != 0)
+  // Closed before the slider had rested: its last position still counts.
+  if (speed_timer != 0) {
     g_source_remove(speed_timer);
+    socket_client->request(SET_KBD_EFFECT, current_effect + " " + std::to_string(current_effect_speed));
+  }
 }
 
 // --- Building the card ------------------------------------------------------
@@ -519,8 +522,11 @@ void VictusKeyboardControl::reload() {
     if (asked != changes || socket_client->link() != BackendLink::Connected)
       return;
 
-    const bool first = keyboard_type.empty();
-    keyboard_type = is_error(answers->type) ? "SINGLE_ZONE" : answers->type;
+    // A failed answer says nothing about the keyboard: keep what is known.
+    if (!is_error(answers->type))
+      keyboard_type = answers->type;
+    else if (keyboard_type.empty())
+      keyboard_type = "SINGLE_ZONE";
     gtk_widget_set_visible(keyboard_page, keyboard_type != "NONE");
     if (keyboard_type == "NONE")
       return;
@@ -533,12 +539,19 @@ void VictusKeyboardControl::reload() {
     int speed = 0;
     stream >> name >> speed;
     const std::string before = current_effect;
+    advance_phase();
     for (const Style &style : kStyles) {
       if (name == style.command)
         current_effect = name;
     }
-    if (speed >= 1 && speed <= 100)
+    if (before != current_effect)
+      breathe_exact = phase_sampled = false;
+    // A speed that waits to be sent is newer than the active one.
+    if (speed >= 1 && speed <= 100 && speed_timer == 0)
       current_effect_speed = speed;
+    // Only a light with colours can be animated.
+    if (current_effect != "STATIC")
+      rgb_supported = true;
 
     const bool silent = is_error(answers->brightness) && is_error(effect);
     if (was_silent && !silent)
@@ -547,16 +560,20 @@ void VictusKeyboardControl::reload() {
     show_state();
     if (silent)
       show_error("The keyboard light does not answer", answers->brightness);
-    read_colours(!first && before == current_effect);
+    read_colours();
   });
 }
 
 // What the keyboard shows. During an animation that is the frame of the moment:
 // good for starting the preview in step, but not the colour the user chose.
-void VictusKeyboardControl::read_colours(bool was_read_before) {
+void VictusKeyboardControl::read_colours() {
   const unsigned asked = changes;
   const bool animated = current_effect != "STATIC";
-  if (animated && was_read_before)
+  if (current_effect == "BREATHE") {
+    read_breathe_base();
+    return;
+  }
+  if (animated && phase_sampled)
     return;
 
   const int zones = four_zones() && !animated ? kZones : 1;
@@ -571,27 +588,24 @@ void VictusKeyboardControl::read_colours(bool was_read_before) {
 
           GdkRGBA color;
           if (!parse_rgb_triplet(reply, &color)) {
-            // A light without colours: a plain backlight.
-            rgb_supported = false;
+            // A light that never showed a colour is taken for a plain
+            // backlight, until a later reading says otherwise. One that did
+            // has only failed to answer.
+            rgb_supported = colours_seen || animated;
             show_state();
             return;
           }
-          rgb_supported = true;
+          rgb_supported = colours_seen = true;
 
           if (!animated) {
             zone_colors[zone] = color;
             if (!by_zone)
               std::fill(zone_colors, zone_colors + kZones, color);
-          } else if (current_effect == "BREATHE") {
-            // Somewhere between dim and full: the same hue at full strength is
-            // the closest guess at the colour that breathes.
-            float top = std::max({color.red, color.green, color.blue});
-            if (top > 0.0f) {
-              for (GdkRGBA &chosen : zone_colors)
-                chosen = {color.red / top, color.green / top, color.blue / top, 1.0f};
-            }
           } else {
             preview_phase = rgba_to_hue(color);
+            preview_last_frame_us = g_get_monotonic_time();
+            // While the light is off the keyboard keeps its last frame.
+            phase_sampled = keyboard_enabled;
             // GET_KEYBOARD_COLOR reports zone 0, which FLOW paints ahead of the
             // base phase by its position along the keyboard.
             if (current_effect == "FLOW") {
@@ -606,6 +620,31 @@ void VictusKeyboardControl::read_colours(bool was_read_before) {
             show_state();
         });
   }
+}
+
+void VictusKeyboardControl::read_breathe_base() {
+  socket_client->request(GET_KBD_EFFECT_COLOR, "", [this, asked = changes](const std::string &reply) {
+    if (asked != changes)
+      return;
+    if (parse_rgb_triplet(reply, &breathe_base)) {
+      breathe_exact = true;
+      show_state();
+      return;
+    }
+    if (breathe_exact)
+      return;
+    // An older backend only tells the frame of the moment, somewhere between
+    // dim and full. The same hue at full strength is the closest guess.
+    socket_client->request(GET_KEYBOARD_COLOR, "", [this, asked](const std::string &reply) {
+      GdkRGBA color;
+      if (asked != changes || !parse_rgb_triplet(reply, &color))
+        return;
+      const float top = std::max({color.red, color.green, color.blue});
+      if (top > 0.0f)
+        breathe_base = {color.red / top, color.green / top, color.blue / top, 1.0f};
+      show_state();
+    });
+  });
 }
 
 // Sends one change and reads back what came of it. The controls already show
@@ -636,6 +675,18 @@ void VictusKeyboardControl::choose_style(const std::string &effect) {
   if (speed_timer != 0) {
     g_source_remove(speed_timer);
     speed_timer = 0;
+  }
+  advance_phase();
+  if (effect != current_effect && effect == "BREATHE") {
+    // It takes up the colour the keyboard shows at that moment, or white.
+    breathe_exact = current_effect == "STATIC";
+    breathe_base = breathe_exact ? zone_colors[0] : shown_colors[0];
+    if (same_colour(breathe_base, {0.0f, 0.0f, 0.0f, 1.0f}))
+      breathe_base = {1.0f, 1.0f, 1.0f, 1.0f};
+  }
+  if (current_effect == "STATIC" && effect != "STATIC") {
+    preview_phase = 0.0;
+    phase_sampled = true;
   }
   current_effect = effect;
   gtk_widget_remove_css_class(note, "error-text");
@@ -670,6 +721,7 @@ void VictusKeyboardControl::on_speed_changed(GtkRange *range, gpointer data) {
     return;
 
   // The preview follows at once, the keyboard when the slider rests.
+  self->advance_phase();
   self->current_effect_speed = static_cast<int>(gtk_range_get_value(range));
   self->changes++;
   if (self->speed_timer != 0)
@@ -748,6 +800,8 @@ void VictusKeyboardControl::show_state() {
       for (const Style &style : kStyles)
         if (current_effect == style.command)
           text = style.description;
+    if (keyboard_enabled && current_effect == "BREATHE" && !breathe_exact)
+      text += " The preview only shows roughly how bright it gets.";
     gtk_label_set_text(GTK_LABEL(note), text.c_str());
     gtk_widget_set_visible(note, !text.empty());
   }
@@ -895,9 +949,13 @@ void VictusKeyboardControl::draw_swatch(GtkDrawingArea *, cairo_t *cr, int width
 // matching one on the drawn keyboard, so the preview shows what the hardware is
 // doing without polling the backend every frame.
 void VictusKeyboardControl::update_preview() {
-  const bool animate = keyboard_enabled && rgb_supported && current_effect != "STATIC";
-  if (animate && preview_tick_id == 0) {
+  const bool running = rgb_supported && current_effect != "STATIC";
+  if (running && !preview_running)
     preview_last_frame_us = g_get_monotonic_time();
+  preview_running = running;
+
+  const bool animate = running && keyboard_enabled;
+  if (animate && preview_tick_id == 0) {
     preview_tick_id = g_timeout_add(33, on_preview_tick, this);
   } else if (!animate && preview_tick_id != 0) {
     g_source_remove(preview_tick_id);
@@ -910,20 +968,26 @@ void VictusKeyboardControl::update_preview() {
   gtk_widget_queue_draw(keyboard_visual);
 }
 
+// Up to now at the current speed, so this comes before a change of speed.
+void VictusKeyboardControl::advance_phase() {
+  const gint64 now_us = g_get_monotonic_time();
+  if (preview_running) {
+    preview_phase += (now_us - preview_last_frame_us) / 1000000.0 / effect_period(current_effect_speed);
+    preview_phase -= std::floor(preview_phase);
+  }
+  preview_last_frame_us = now_us;
+}
+
 gboolean VictusKeyboardControl::on_preview_tick(gpointer data) {
   VictusKeyboardControl *self = static_cast<VictusKeyboardControl *>(data);
 
-  gint64 now_us = g_get_monotonic_time();
-  double elapsed = (now_us - self->preview_last_frame_us) / 1000000.0;
-  self->preview_last_frame_us = now_us;
-  self->preview_phase += elapsed / effect_period(self->current_effect_speed);
-  self->preview_phase -= std::floor(self->preview_phase);
+  self->advance_phase();
   const double phase = self->preview_phase;
 
   if (self->current_effect == "BREATHE") {
     const float level = static_cast<float>(
         0.15 + 0.85 * (0.5 - 0.5 * std::cos(2.0 * M_PI * phase)));
-    const GdkRGBA &base = self->zone_colors[0];
+    const GdkRGBA &base = self->breathe_base;
     std::fill(self->shown_colors, self->shown_colors + kZones,
               GdkRGBA{base.red * level, base.green * level, base.blue * level, 1.0f});
   } else if (self->current_effect == "FLOW" && self->four_zones()) {

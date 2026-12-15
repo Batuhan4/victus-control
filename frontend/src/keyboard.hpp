@@ -29,6 +29,7 @@ private:
 
   std::string keyboard_type;  // "SINGLE_ZONE", "FOUR_ZONE" or "NONE"
   bool rgb_supported = true;  // false: the light can only be switched on and off
+  bool colours_seen = false;  // the light has shown a colour at least once
   bool was_silent = false;    // the last reading got nothing but errors
   bool keyboard_enabled = false;
   GdkRGBA zone_colors[kZones];  // the colours chosen; a single zone uses the first
@@ -66,11 +67,18 @@ private:
   std::vector<std::unique_ptr<Swatch>> swatches;
   GtkWidget *colour_label;
 
+  // What BREATHE pulses. `breathe_exact` is false while that is a guess from
+  // the dimmed frame on the keyboard.
+  GdkRGBA breathe_base = {1.0f, 1.0f, 1.0f, 1.0f};
+  bool breathe_exact = false;
+  bool phase_sampled = false;   // the preview runs in step with the keyboard
+
   // Drives the on-screen preview so the drawn keyboard animates along with the
   // real one. Runs locally rather than polling the backend every frame.
   guint preview_tick_id = 0;
   double preview_phase = 0.0;
   gint64 preview_last_frame_us = 0;
+  bool preview_running = false; // counts on while the light is off, as the backend does
 
   bool four_zones() const { return keyboard_type == "FOUR_ZONE"; }
 
@@ -82,7 +90,8 @@ private:
   void show_state();
   void show_colour();
   void show_error(const std::string &what, const std::string &reply);
-  void read_colours(bool was_read_before);
+  void read_colours();
+  void read_breathe_base();
 
   void choose_style(const std::string &effect);
   void choose_colour(const GdkRGBA &colour);
@@ -91,6 +100,7 @@ private:
   void send(ServerCommands type, const std::string &arguments, const std::string &failure);
 
   void update_preview();
+  void advance_phase();
   int zone_at(double x, double y) const;
 
   static void draw_keyboard_visual(GtkDrawingArea *area, cairo_t *cr, int width,

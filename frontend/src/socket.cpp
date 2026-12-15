@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <iostream>
 #include <cstring>
+#include <sstream>
 #include <vector>
 #include <cerrno>
 
@@ -68,8 +69,8 @@ bool read_u32_le(int socket, uint32_t *value) {
 
 namespace {
 
-// Longer than anything the backend does on purpose: setting fan 2 waits out a
-// 10 s gap after fan 1.
+// Longer than anything the backend does on purpose: SET_FAN_SPEED for fan 2
+// waits out a 10 s gap after fan 1.
 constexpr int kReplyTimeoutSeconds = 30;
 
 struct Delivery {
@@ -87,7 +88,8 @@ VictusSocketClient::VictusSocketClient(const std::string &path)
 {
   command_prefix_map = {
       {GET_FAN_SPEED, "GET_FAN_SPEED"},
-      {SET_FAN_SPEED, "SET_FAN_SPEED"},
+      {SET_FAN_SPEEDS, "SET_FAN_SPEEDS"},
+      {GET_FAN_SPEEDS_RESULT, "GET_FAN_SPEEDS_RESULT"},
       {SET_FAN_MODE, "SET_FAN_MODE"},
       {GET_FAN_MODE, "GET_FAN_MODE"},
       {GET_FAN_TARGET_SUPPORT, "GET_FAN_TARGET_SUPPORT"},
@@ -100,6 +102,7 @@ VictusSocketClient::VictusSocketClient(const std::string &path)
       {SET_KBD_BRIGHTNESS, "SET_KBD_BRIGHTNESS"},
       {GET_KBD_EFFECT, "GET_KBD_EFFECT"},
       {SET_KBD_EFFECT, "SET_KBD_EFFECT"},
+      {GET_KBD_EFFECT_COLOR, "GET_KBD_EFFECT_COLOR"},
       {GET_KEYBOARD_TYPE, "GET_KEYBOARD_TYPE"},
       {GET_CPU_TEMP, "GET_CPU_TEMP"},
       {GET_GPU_TEMP, "GET_GPU_TEMP"},
@@ -154,7 +157,7 @@ void VictusSocketClient::work(std::weak_ptr<bool> still_alive)
       queue.pop_front();
     }
 
-    std::string reply = send_command(job.line);
+    std::string reply = deliver(job.line);
     if (changes_a_setting(job.line))
       std::cout << job.line << " -> " << reply << std::endl;
 
@@ -169,6 +172,44 @@ void VictusSocketClient::work(std::weak_ptr<bool> still_alive)
         },
         new Delivery{still_alive, std::move(job.on_reply), std::move(reply)});
   }
+}
+
+// Sends one command. A backend from before the two-fan commands refuses them
+// without doing anything, and then gets the single steps instead. They follow
+// each other at once: that backend keeps the gap itself, and drops fan 2 when
+// the mode changes meanwhile. It answers nothing else for those ten seconds.
+// After a lost connection the rest is dropped: a restarted backend may be in
+// another mode by then.
+std::string VictusSocketClient::deliver(const std::string &line)
+{
+  std::string reply = send_command(line);
+
+  std::istringstream words(line);
+  std::string command, mode, fan1_rpm, fan2_rpm;
+  words >> command;
+  if (command == "SET_FAN_MODE")
+    words >> mode;
+  else if (command != "SET_FAN_SPEEDS")
+    return reply;
+  words >> fan1_rpm >> fan2_rpm;
+  if (fan2_rpm.empty() || (reply != "ERROR: Unknown command" &&
+                           reply.rfind("ERROR: Invalid fan mode", 0) != 0))
+    return reply;
+
+  reply = mode.empty() ? "OK" : send_command("SET_FAN_MODE " + mode);
+  if (reply == "OK")
+    reply = send_command("SET_FAN_SPEED 1 " + fan1_rpm, false);
+  if (reply != "OK")
+    return reply;
+  {
+    // Not worth the wait when something newer is in line already.
+    std::lock_guard<std::mutex> lock(queue_mutex);
+    for (const Job &job : queue) {
+      if (job.line.rfind("SET_FAN_", 0) == 0)
+        return "ERROR: Replaced by a newer choice";
+    }
+  }
+  return send_command("SET_FAN_SPEED 2 " + fan2_rpm, false);
 }
 
 bool VictusSocketClient::connect_to_server()
@@ -218,7 +259,7 @@ void VictusSocketClient::close_socket()
   }
 }
 
-std::string VictusSocketClient::send_command(const std::string &command)
+std::string VictusSocketClient::send_command(const std::string &command, bool may_reconnect)
 {
   const uint32_t len = static_cast<uint32_t>(command.length());
 
@@ -227,7 +268,7 @@ std::string VictusSocketClient::send_command(const std::string &command)
   // new connection is safe.
   bool sent = false;
   for (int attempt = 0; attempt < 2 && !sent; attempt++) {
-    if (!connect_to_server())
+    if ((!may_reconnect && sockfd == -1) || !connect_to_server())
       return "ERROR: No server connection";
     sent = send_u32_le(sockfd, len) && send_all(sockfd, command.c_str(), len);
     if (!sent)

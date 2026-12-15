@@ -27,7 +27,7 @@ public:
 
 	explicit VictusControl(GtkApplication *application)
 	{
-		socket_client = std::make_shared<VictusSocketClient>("/run/victus-control/victus_backend.sock");
+		socket_client = std::make_shared<VictusSocketClient>(VICTUS_SOCKET_PATH);
 		fan_control = std::make_unique<VictusFanControl>(socket_client);
 		keyboard_control = std::make_unique<VictusKeyboardControl>(socket_client);
 

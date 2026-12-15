@@ -70,7 +70,6 @@ const int RPM_STEPS = 8;
 // The slider has to rest this long before a speed is sent, so a drag is one
 // request and not one per step.
 const guint kSliderRestMs = 250;
-const guint kFanGapSeconds = 10;
 
 // A reply that takes longer than this is worth a word.
 const gint64 kSlowReplyUs = 6 * G_USEC_PER_SEC;
@@ -117,6 +116,13 @@ int rpm_for_level(int level, int max_rpm)
     double step = static_cast<double>(max_rpm - MIN_RPM) / static_cast<double>(RPM_STEPS - 1);
     int rpm = static_cast<int>(std::round(MIN_RPM + (level - 1) * step));
     return std::clamp(rpm, MIN_RPM, max_rpm);
+}
+
+// Both fans at a level, the way the backend takes them.
+std::string speeds_for(int level)
+{
+    return std::to_string(rpm_for_level(level, FAN1_MAX_RPM)) + " " +
+           std::to_string(rpm_for_level(level, FAN2_MAX_RPM));
 }
 
 bool is_error(const std::string &reply) { return reply.rfind("ERROR", 0) == 0; }
@@ -176,7 +182,7 @@ bool parse_number(const std::string &text, double *out)
 
 VictusFanControl::VictusFanControl(std::shared_ptr<VictusSocketClient> client)
     : socket_client(std::move(client)),
-      readings_client(std::make_unique<VictusSocketClient>("/run/victus-control/victus_backend.sock"))
+      readings_client(std::make_unique<VictusSocketClient>(VICTUS_SOCKET_PATH))
 {
     // No outer margins: this box is the card, and its padding comes from the
     // stylesheet. Margins here would sit outside the card's border.
@@ -203,11 +209,10 @@ VictusFanControl::~VictusFanControl()
 {
     g_source_remove(refresh_timer);
     g_source_remove(rotor_timer);
-    // Closed between the two fans: hand fan 2 over now. The backend keeps the
-    // gap itself, and the client waits for it after the window is gone.
-    if (fan2_timer != 0)
-        socket_client->request(SET_FAN_SPEED, "2 " + std::to_string(fan2_waiting_rpm), nullptr);
-    stop_speed_timers();
+    // Closed before the slider had rested: its last position still counts.
+    if (speed_timer != 0)
+        socket_client->request(SET_FAN_SPEEDS, speeds_for(wanted_level));
+    forget_speed_change();
 }
 
 // --- Building the card ------------------------------------------------------
@@ -367,7 +372,8 @@ void VictusFanControl::build_tiles()
 
 void VictusFanControl::reload()
 {
-    socket_client->request(GET_FAN_TARGET_SUPPORT, "", [this](const std::string &reply) {
+    // What the user changes from here on is newer than any of the answers.
+    socket_client->request(GET_FAN_TARGET_SUPPORT, "", [this, asked = changes](const std::string &reply) {
         if (socket_client->link() != BackendLink::Connected)
             return;
         // A backend that does not know the question yet is asked the way it
@@ -375,15 +381,15 @@ void VictusFanControl::reload()
         support = is_error(reply) ? "SUPPORTED" : reply;
         show_support();
         show_mode();        // and an error from before is not news any more
-        read_mode();
+        read_mode(asked);
         if (on_ready)
             on_ready();
     });
 }
 
-void VictusFanControl::read_mode()
+void VictusFanControl::read_mode(unsigned asked)
 {
-    socket_client->request(GET_FAN_MODE, "", [this, asked = changes](const std::string &reply) {
+    socket_client->request(GET_FAN_MODE, "", [this, asked](const std::string &reply) {
         if (asked != changes || is_error(reply))
             return;
         if (reply != current_mode) {
@@ -396,11 +402,12 @@ void VictusFanControl::read_mode()
             return;
         socket_client->request(GET_MANUAL_FAN_TARGET, "", [this, asked](const std::string &target) {
             double rpm = 0.0;
-            if (asked != changes || is_error(target) || !parse_number(target, &rpm))
+            // A speed that waits to be sent is newer than the active target.
+            if (asked != changes || speed_timer != 0 || is_error(target) || !parse_number(target, &rpm))
                 return;
             manual_target = static_cast<int>(rpm);
             set_slider(*manual_target);
-            if (speed_timer == 0 && fan2_timer == 0)
+            if (!fan2_pending && !gtk_widget_has_css_class(manual_note, "error-text"))
                 show_manual_note();
         });
     });
@@ -418,7 +425,7 @@ void VictusFanControl::refresh()
     refresh_started_us = g_get_monotonic_time();
 
     struct Round {
-        std::string fan1, fan2, cpu, gpu, gpu_load, vram;
+        std::string fan1, fan2, cpu, gpu, gpu_load, vram, fan2_result;
         unsigned asked;
     };
     auto round = std::make_shared<Round>();
@@ -433,6 +440,8 @@ void VictusFanControl::refresh()
     readings_client->request(GET_GPU_TEMP, "", into(round, &Round::gpu));
     readings_client->request(GET_GPU_USAGE, "", into(round, &Round::gpu_load));
     readings_client->request(GET_GPU_VRAM, "", into(round, &Round::vram));
+    if (fan2_pending)
+        readings_client->request(GET_FAN_SPEEDS_RESULT, "", into(round, &Round::fan2_result));
     // The mode comes along, because the panel applet or another program may
     // have changed it.
     readings_client->request(GET_FAN_MODE, "", [this, round](const std::string &mode) {
@@ -481,9 +490,12 @@ void VictusFanControl::refresh()
                 gtk_widget_queue_draw(panel.area);
         }
 
-        if (!is_error(mode) && !current_mode.empty() && mode != current_mode &&
-            round->asked == changes && pending_mode.empty())
-            read_mode();
+        if (!is_error(mode) && round->asked == changes && pending_mode.empty()) {
+            if (fan2_pending && !round->fan2_result.empty() && round->fan2_result != "PENDING")
+                show_fan2_result(round->fan2_result, mode);
+            else if (!current_mode.empty() && mode != current_mode)
+                read_mode(changes);
+        }
         first_round_done = true;
         show_summary();
     });
@@ -492,12 +504,24 @@ void VictusFanControl::refresh()
 void VictusFanControl::choose_mode(const std::string &mode)
 {
     const unsigned change = ++changes;
-    stop_speed_timers();
+    forget_speed_change();
     manual_target.reset();
     pending_mode = mode;
     show_mode();
 
-    socket_client->request(SET_FAN_MODE, mode, [this, change, mode](const std::string &reply) {
+    std::string arguments = mode;
+    int level = 1;
+    if (mode == "MANUAL") {
+        // Start from the speed the fans have now, not from the lowest:
+        // switching to Manual should not cool the laptop any less. The speeds
+        // go along with the mode, so there is no Manual without them.
+        if (fans[0].valid)
+            set_slider(static_cast<int>(fans[0].reading));
+        level = slider_level();
+        arguments += " " + speeds_for(level);
+    }
+
+    socket_client->request(SET_FAN_MODE, arguments, [this, change, mode, level](const std::string &reply) {
         // Something newer was chosen while this was on its way.
         if (change != changes)
             return;
@@ -505,85 +529,90 @@ void VictusFanControl::choose_mode(const std::string &mode)
         if (reply != "OK") {
             std::cerr << "Failed to set fan mode: " << reply << std::endl;
             show_mode();
-            show_mode_error(mode, reply);
-            read_mode();
+            // Say which mode is active now; that need not be the one before.
+            socket_client->request(GET_FAN_MODE, "", [this, change, mode, reply](const std::string &now) {
+                if (change != changes)
+                    return;
+                if (!is_error(now))
+                    current_mode = now;
+                show_mode();
+                show_mode_error(mode, reply);
+                show_summary();
+                // Speeds accepted before this are still being set.
+                fan2_pending = current_mode == "MANUAL";
+                read_mode(change);
+            });
             return;
         }
 
         current_mode = mode;
-        if (mode == "MANUAL") {
-            // Start from the speed the fans have now, not from the lowest:
-            // switching to Manual should not cool the laptop any less.
-            if (fans[0].valid)
-                set_slider(static_cast<int>(fans[0].reading));
-            apply_speed(slider_level());
-        }
+        if (mode == "MANUAL")
+            speed_accepted(level);
         show_mode();
         show_summary();
     });
 }
 
-void VictusFanControl::stop_speed_timers()
+// What was still to be sent or reported about a speed is not news any more.
+void VictusFanControl::forget_speed_change()
 {
     if (speed_timer != 0)
         g_source_remove(speed_timer);
-    if (fan2_timer != 0)
-        g_source_remove(fan2_timer);
-    speed_timer = fan2_timer = 0;
+    speed_timer = 0;
+    fan2_pending = false;
 }
 
-// Sets fan 1 now and fan 2 after the gap the firmware needs. A newer speed or
-// another mode in between cancels the second half.
+// Hands both speeds to the backend in one command. It sets fan 1 at once and
+// fan 2 after the gap the firmware needs, unless something newer comes first.
 void VictusFanControl::apply_speed(int level)
 {
     const unsigned change = ++changes;
-    stop_speed_timers();
+    forget_speed_change();
     manual_target.reset();
 
-    const int fan1_rpm = rpm_for_level(level, FAN1_MAX_RPM);
-    const int fan2_rpm = rpm_for_level(level, FAN2_MAX_RPM);
+    show_manual_note("Setting the fans…");
+    socket_client->request(SET_FAN_SPEEDS, speeds_for(level), [this, change, level](const std::string &reply) {
+        if (change != changes)
+            return;
+        if (reply == "OK") {
+            speed_accepted(level);
+            return;
+        }
+        show_speed_error("Could not set the fans", reply);
+        read_mode(change);
+    });
+}
 
-    auto failed = [this](int fan, const std::string &reply) {
-        std::cerr << "Failed to set fan " << fan << " speed: " << reply << std::endl;
-        show_manual_note("Could not set fan " + std::to_string(fan) + ": " +
-                         error_detail(reply) + ". Move the slider to try again.");
-        gtk_widget_add_css_class(manual_note, "error-text");
-    };
+void VictusFanControl::speed_accepted(int level)
+{
+    manual_target = rpm_for_level(level, FAN1_MAX_RPM);
+    fan2_pending = true;
+    show_manual_note("Fan 1 is set. Fan 2 follows in 10 seconds.");
+}
 
-    show_manual_note("Setting fan 1…");
-    socket_client->request(SET_FAN_SPEED, "1 " + std::to_string(fan1_rpm),
-        [this, change, fan1_rpm, fan2_rpm, failed](const std::string &reply) {
-            if (change != changes)
-                return;
-            if (reply != "OK") {
-                failed(1, reply);
-                return;
-            }
-            manual_target = fan1_rpm;
-            show_manual_note("Fan 1 is set. Fan 2 follows in 10 seconds.");
+void VictusFanControl::show_speed_error(const std::string &what, const std::string &reply)
+{
+    std::cerr << what << ": " << reply << std::endl;
+    show_manual_note(what + ": " + error_detail(reply) + ". Move the slider to try again.");
+    gtk_widget_add_css_class(manual_note, "error-text");
+}
 
-            fan2_waiting_rpm = fan2_rpm;
-            struct Second { VictusFanControl *self; unsigned change; int rpm;
-                            std::function<void(int, const std::string &)> failed; };
-            fan2_timer = g_timeout_add_seconds_full(G_PRIORITY_DEFAULT, kFanGapSeconds,
-                [](gpointer data) -> gboolean {
-                    auto *second = static_cast<Second *>(data);
-                    VictusFanControl *self = second->self;
-                    self->fan2_timer = 0;
-                    self->socket_client->request(SET_FAN_SPEED, "2 " + std::to_string(second->rpm),
-                        [self, change = second->change, failed = second->failed](const std::string &reply) {
-                            if (change != self->changes)
-                                return;
-                            if (reply != "OK")
-                                failed(2, reply);
-                            else
-                                self->show_manual_note();
-                        });
-                    return G_SOURCE_REMOVE;
-                },
-                new Second{this, change, fan2_rpm, failed},
-                [](gpointer data) { delete static_cast<Second *>(data); });
-        });
+void VictusFanControl::show_fan2_result(const std::string &result, const std::string &mode)
+{
+    fan2_pending = false;
+    // An older backend does not know the question; it answered when all was done.
+    const bool failed = is_error(result) && result != "ERROR: Unknown command";
+    if (failed && mode != "MANUAL") {
+        current_mode = mode;
+        show_mode();
+        show_mode_error("MANUAL", result);
+    } else if (failed) {
+        show_speed_error("Could not set fan 2", result);
+    } else if (!gtk_widget_has_css_class(manual_note, "error-text")) {
+        show_manual_note();
+    }
+    // Another program may have set other speeds in between.
+    read_mode(changes);
 }
 
 // --- Showing the state ------------------------------------------------------
@@ -727,11 +756,11 @@ void VictusFanControl::show_mode()
 
 void VictusFanControl::show_mode_error(const std::string &mode, const std::string &reply)
 {
-    std::string still = find_mode(current_mode)
-                            ? " The fans are still on " + mode_label(current_mode) + "."
+    std::string now = find_mode(current_mode)
+                            ? " The fans are on " + mode_label(current_mode) + "."
                             : "";
     set_text(mode_description, "Could not switch to " + mode_label(mode) + " (" +
-                                   error_detail(reply) + ")." + still);
+                                   error_detail(reply) + ")." + now);
     gtk_widget_add_css_class(mode_description, "error-text");
 }
 
@@ -810,14 +839,15 @@ void VictusFanControl::on_speed_slider_changed(GtkRange *range, gpointer data)
     // Counts from now, or a reading of the old target would move the slider
     // back under the pointer.
     self->changes++;
-    self->stop_speed_timers();
+    self->forget_speed_change();
     self->manual_target.reset();
     gtk_scale_set_format_value_func(GTK_SCALE(range), format_speed_level, self, nullptr);
     self->show_manual_note("Setting the fans…");
+    self->wanted_level = self->slider_level();
     self->speed_timer = g_timeout_add(kSliderRestMs, [](gpointer data) -> gboolean {
         auto *self = static_cast<VictusFanControl *>(data);
         self->speed_timer = 0;
-        self->apply_speed(self->slider_level());
+        self->apply_speed(self->wanted_level);
         return G_SOURCE_REMOVE;
     }, self);
 }

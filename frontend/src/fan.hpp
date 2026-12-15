@@ -80,8 +80,10 @@ private:
     // the user changed something does not put the old state back.
     unsigned changes = 0;
     guint speed_timer = 0;          // waits for the slider to come to rest
-    guint fan2_timer = 0;           // the firmware wants 10 s between the fans
-    int fan2_waiting_rpm = 0;
+    int wanted_level = 1;           // what it will send then
+    // The backend sets fan 2 ten seconds after fan 1, with or without this
+    // window. True until it has said how that went.
+    bool fan2_pending = false;
 
     // Previous /proc/stat totals, so CPU load is a delta between refreshes
     // rather than the meaningless since-boot average.
@@ -134,11 +136,14 @@ private:
     void show_support();
     void show_manual_note(const std::string &progress = "");
     void choose_mode(const std::string &mode);
-    void read_mode();
+    void read_mode(unsigned asked);
     void set_slider(int rpm);
     int slider_level() const;
     void apply_speed(int level);
-    void stop_speed_timers();
+    void speed_accepted(int level);
+    void show_fan2_result(const std::string &result, const std::string &mode);
+    void show_speed_error(const std::string &what, const std::string &reply);
+    void forget_speed_change();
 
     void load_history_preference();
     void save_history_preference();
