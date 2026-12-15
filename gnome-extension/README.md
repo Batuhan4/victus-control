@@ -12,13 +12,22 @@ A GNOME Shell extension for controlling HP Victus / Omen fan modes and keyboard 
 ## Requirements
 
 - **victus-control backend**: This extension requires the `victus-backend.service` to be running
-- **GNOME Shell**: Version 45 or later
+- **GNOME Shell**: Versions 45–49 as declared in [metadata.json](metadata.json)
 - **HP Victus / Omen laptop**: The patched `hp_wmi` driver must be installed
 
 ## Support Scope
 
 - Fully integrated with the main `victus-control` installer on Fedora and Arch-based systems.
 - Should also work on Ubuntu GNOME and other GNOME desktops if the backend service is already installed and exposing `/run/victus-control/victus_backend.sock`.
+
+On GNOME Shell 50 or newer, the default version check prevents this extension from loading because those versions are not declared in its manifest. If the panel icon is missing after a GNOME upgrade, check the shell version and extension state:
+
+```bash
+gnome-shell --version
+gnome-extensions info victus-control@victus
+```
+
+This restriction applies to the GNOME panel extension, not the standalone GTK app.
 
 ## Installation
 
