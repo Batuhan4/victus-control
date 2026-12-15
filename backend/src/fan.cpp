@@ -31,6 +31,17 @@ static std::atomic<int> fan_thread_generation(0);
 static std::mutex fan_state_mutex;
 static std::optional<int> last_fan1_speed;
 static std::optional<int> last_fan2_speed;
+// Every fan speed a client asks for gets a number on arrival. Per fan, the
+// newest one that was accepted: an older one still waiting for the inter-fan
+// gap gives way to it. A newer one that failed leaves the older in place.
+static std::atomic<int> fan_request_count(0);
+static std::array<std::atomic<int>, 2> fan_accepted_request = {0, 0};
+// The latest two-fan operation and how it went, and the one that is going to
+// set fan 2 (0: none) with its generation; guarded by fan_state_mutex.
+static int fan_pair_request = 0;
+static std::string fan_pair_result = "OK";
+static int fan_pair_waiting = 0;
+static int fan_pair_waiting_generation = 0;
 static std::mutex mode_change_mutex;
 static std::string requested_mode = "AUTO";
 static std::atomic<bool> fan_mode_requires_root(false);
@@ -749,11 +760,14 @@ static void better_auto_worker();
 
 // Restore applies fan 1 during startup. RestoreLate applies fan 2 from a
 // background thread once the inter-fan gap has passed, and gives way to
-// anything a client has done in the meantime.
-enum class FanSpeedSource { Client, BetterAuto, Watchdog, Restore, RestoreLate };
+// anything a client has done in the meantime. ClientPair is one half of a
+// two-fan operation, whose generation and request number were taken when it arrived.
+enum class FanSpeedSource { Client, ClientPair, BetterAuto, Watchdog, Restore, RestoreLate };
 static std::string apply_fan_speed(const std::string &fan_num, const std::string &speed,
-                                   FanSpeedSource source, int generation = 0);
+                                   FanSpeedSource source, int generation = 0, int request = 0);
 static constexpr const char *kRestoreCancelled = "CANCELLED";
+static constexpr const char *kManualEndedError = "ERROR: Manual fan mode is no longer active";
+static constexpr const char *kTargetReplacedError = "ERROR: Replaced by a newer fan speed";
 
 // --- Remembered fan profile --------------------------------------------------
 //
@@ -1248,7 +1262,8 @@ std::string get_fan_mode()
 
 // Switches profile. `persist` is false for the modes the service picks for
 // itself at start-up, which must not overwrite what the user last chose.
-static std::string apply_fan_mode(const std::string &mode, bool persist)
+// `generation` receives the one this change started.
+static std::string apply_fan_mode(const std::string &mode, bool persist, int *generation = nullptr)
 {
     if (fan_control_disabled()) {
         return kFanControlDisabledError;
@@ -1269,8 +1284,10 @@ static std::string apply_fan_mode(const std::string &mode, bool persist)
 
     auto result = mode == "BETTER_AUTO" ? start_better_auto() : write_hw_fan_mode(mode);
     if (result == "OK") {
+        bool still_manual = false;
         {
             std::lock_guard<std::mutex> lock(fan_state_mutex);
+            still_manual = mode == "MANUAL" && requested_mode == "MANUAL";
             if (mode != requested_mode) {
                 last_fan1_speed.reset();
                 last_fan2_speed.reset();
@@ -1279,7 +1296,14 @@ static std::string apply_fan_mode(const std::string &mode, bool persist)
         }
         if (persist) {
             save_fan_state();
-            start_fan_watchdog(mode);
+            // Choosing MANUAL again keeps its targets, so it must not cancel
+            // the one that is still waiting for the inter-fan gap either.
+            if (!still_manual) {
+                start_fan_watchdog(mode);
+            }
+        }
+        if (generation != nullptr) {
+            *generation = fan_thread_generation;
         }
     }
     return result;
@@ -1298,6 +1322,136 @@ static bool fall_back_to_firmware()
         return false;
     }
     return true;
+}
+
+// After a target could not be set: MANUAL that has no working target for both
+// fans is worse than the firmware curve. Does nothing once a client has moved
+// on, or while an earlier operation is still going to complete it.
+static bool leave_incomplete_manual(int generation)
+{
+    std::lock_guard<std::mutex> change_lock(mode_change_mutex);
+    std::lock_guard<std::mutex> apply_lock(fan_apply_mutex);
+    {
+        std::lock_guard<std::mutex> lock(fan_state_mutex);
+        const bool completing = fan_pair_waiting != 0 && fan_pair_waiting_generation == generation;
+        if (fan_thread_generation != generation || requested_mode != "MANUAL" ||
+            completing || (last_fan1_speed && last_fan2_speed)) {
+            return false;
+        }
+    }
+    return fall_back_to_firmware();
+}
+
+static void finish_fan_pair(int request, const std::string &result)
+{
+    std::lock_guard<std::mutex> lock(fan_state_mutex);
+    if (request == fan_pair_request) {
+        fan_pair_result = result;
+    }
+}
+
+static std::string fan_pair_failed(int request, std::string result, int generation)
+{
+    std::cerr << "Could not set both fans: " << result << std::endl;
+    if (leave_incomplete_manual(generation)) {
+        result += ", so the firmware runs the fans";
+    }
+    finish_fan_pair(request, result);
+    return result;
+}
+
+static std::string start_fan_pair(const std::string &fan1_speed, const std::string &fan2_speed,
+                                  int generation)
+{
+    int request = 0;
+    {
+        std::lock_guard<std::mutex> lock(fan_state_mutex);
+        request = ++fan_request_count;
+        fan_pair_request = request;
+        fan_pair_result = "PENDING";
+    }
+
+    auto result = apply_fan_speed("1", fan1_speed, FanSpeedSource::ClientPair, generation, request);
+    if (result == kManualEndedError) {
+        finish_fan_pair(request, "CANCELLED");
+        return result;
+    }
+    // A newer fan 1 target says nothing about fan 2, which checks for itself.
+    if (result != "OK" && result != kTargetReplacedError) {
+        return fan_pair_failed(request, result, generation);
+    }
+
+    {
+        // From here on this operation stands, so an older fan 2 target does not.
+        std::lock_guard<std::mutex> lock(fan_state_mutex);
+        fan_accepted_request[1] = std::max(fan_accepted_request[1].load(), request);
+        if (request > fan_pair_waiting) {
+            fan_pair_waiting = request;
+            fan_pair_waiting_generation = generation;
+        }
+    }
+    std::thread([=]() {
+        auto result = apply_fan_speed("2", fan2_speed, FanSpeedSource::ClientPair, generation, request);
+        {
+            std::lock_guard<std::mutex> lock(fan_state_mutex);
+            if (fan_pair_waiting == request) {
+                fan_pair_waiting = 0;
+            }
+        }
+        if (result == "OK") {
+            finish_fan_pair(request, result);
+        } else if (result == kManualEndedError || result == kTargetReplacedError) {
+            finish_fan_pair(request, "CANCELLED");
+        } else {
+            fan_pair_failed(request, result, generation);
+        }
+    }).detach();
+    return "OK";
+}
+
+// Both are checked before anything is written.
+static bool valid_fan_speeds(const std::string &fan1_speed, const std::string &fan2_speed)
+{
+    int rpm = 0;
+    return parse_strict_int(fan1_speed, &rpm) && rpm >= 0 &&
+           parse_strict_int(fan2_speed, &rpm) && rpm >= 0;
+}
+
+std::string set_fan_speeds(const std::string &fan1_speed, const std::string &fan2_speed)
+{
+    int generation = fan_thread_generation;
+    if (fan_control_disabled()) {
+        return kFanControlDisabledError;
+    }
+    if (!fan_targets_supported()) {
+        return kFanTargetsUnsupportedError;
+    }
+    if (!valid_fan_speeds(fan1_speed, fan2_speed)) {
+        return "ERROR: Invalid fan speed";
+    }
+    {
+        std::lock_guard<std::mutex> lock(fan_state_mutex);
+        if (requested_mode != "MANUAL") {
+            return kManualEndedError;
+        }
+    }
+    return start_fan_pair(fan1_speed, fan2_speed, generation);
+}
+
+std::string set_manual_fan_mode(const std::string &fan1_speed, const std::string &fan2_speed)
+{
+    if (!valid_fan_speeds(fan1_speed, fan2_speed)) {
+        return "ERROR: Invalid fan speed";
+    }
+    int generation = 0;
+    auto result = apply_fan_mode("MANUAL", true, &generation);
+    return result == "OK" ? start_fan_pair(fan1_speed, fan2_speed, generation) : result;
+}
+
+std::string get_fan_speeds_result()
+{
+    std::lock_guard<std::mutex> lock(fan_state_mutex);
+    return fan_pair_result;
 }
 
 // Second half of a MANUAL restore, run off the startup path. A client that
@@ -1562,7 +1716,7 @@ std::string get_gpu_temperature()
 }
 
 static std::string apply_fan_speed(const std::string &fan_num, const std::string &speed,
-                                   FanSpeedSource source, int generation)
+                                   FanSpeedSource source, int generation, int request)
 {
     if (fan_control_disabled()) {
         return kFanControlDisabledError;
@@ -1588,11 +1742,14 @@ static std::string apply_fan_speed(const std::string &fan_num, const std::string
     }
     if (source == FanSpeedSource::Client) {
         generation = fan_thread_generation.load();
+        request = ++fan_request_count;
     }
+    const bool from_client = source == FanSpeedSource::Client || source == FanSpeedSource::ClientPair;
+    auto replaced = [&] { return from_client && request < fan_accepted_request[index]; };
     std::unique_lock<std::mutex> apply_lock(fan_apply_mutex);
     while (index == 1 && fan_last_apply[0] != std::chrono::steady_clock::time_point::min() &&
            (source == FanSpeedSource::Restore || source == FanSpeedSource::BetterAuto ||
-            generation == fan_thread_generation)) {
+            generation == fan_thread_generation) && !replaced()) {
         auto ready_at = fan_last_apply[0] + kFanApplyGap;
         if (std::chrono::steady_clock::now() >= ready_at) {
             break;
@@ -1602,13 +1759,16 @@ static std::string apply_fan_speed(const std::string &fan_num, const std::string
         apply_lock.lock();
     }
 
-    if (source == FanSpeedSource::Client || source == FanSpeedSource::Watchdog ||
+    if (from_client || source == FanSpeedSource::Watchdog ||
         source == FanSpeedSource::RestoreLate) {
         std::lock_guard<std::mutex> lock(fan_state_mutex);
         if (requested_mode != "MANUAL" || generation != fan_thread_generation) {
             if (source == FanSpeedSource::Watchdog) return "OK";
             if (source == FanSpeedSource::RestoreLate) return kRestoreCancelled;
-            return "ERROR: Manual fan mode is no longer active";
+            return kManualEndedError;
+        }
+        if (replaced()) {
+            return kTargetReplacedError;
         }
         if (source == FanSpeedSource::RestoreLate &&
             (index == 0 ? last_fan1_speed : last_fan2_speed)) {
@@ -1627,13 +1787,18 @@ static std::string apply_fan_speed(const std::string &fan_num, const std::string
     int result = run_helper_command({kSudoPath, kFanSpeedHelperPath, fan_num, std::to_string(clamped_speed)});
     fan_last_apply[index] = std::chrono::steady_clock::now();
     if (result == 0) {
-        if (source == FanSpeedSource::Client || source == FanSpeedSource::Restore ||
+        if (from_client || source == FanSpeedSource::Restore ||
             source == FanSpeedSource::RestoreLate) {
             {
                 std::lock_guard<std::mutex> lock(fan_state_mutex);
                 (index == 0 ? last_fan1_speed : last_fan2_speed) = clamped_speed;
+                if (from_client) {
+                    fan_accepted_request[index] = std::max(fan_accepted_request[index].load(), request);
+                }
             }
-            if (source == FanSpeedSource::Client) {
+            // Half of a two-fan operation is not a profile yet.
+            if (source == FanSpeedSource::Client ||
+                (source == FanSpeedSource::ClientPair && index == 1)) {
                 save_fan_state();
             }
         }

@@ -9,6 +9,18 @@ std::string get_fan_mode();
 std::string get_fan_speed(const std::string &fan_num);
 std::string get_fan_max_speed(const std::string &fan_num);
 std::string set_fan_speed(const std::string &fan_num, const std::string &speed);
+
+// Both fans as one operation: fan 1 is set before this returns, fan 2 follows
+// from a background thread after the inter-fan gap, whether or not the client
+// is still there. A mode change or a newer target for the same fan, from any
+// client, cancels what is left of it. Only works while MANUAL is active.
+std::string set_fan_speeds(const std::string &fan1_speed, const std::string &fan2_speed);
+// The same together with the switch to MANUAL, so that MANUAL never starts
+// without targets. If one cannot be set, the firmware gets the fans back.
+std::string set_manual_fan_mode(const std::string &fan1_speed, const std::string &fan2_speed);
+// How the latest of these operations went: "PENDING" until fan 2 is set, then
+// "OK", "CANCELLED" (something newer took over) or an error.
+std::string get_fan_speeds_result();
 std::string get_manual_fan_target();
 std::string get_cpu_temperature();
 std::string get_gpu_temperature();

@@ -59,7 +59,7 @@ void signal_handler(int) {
 bool send_all(int socket, const void *buffer, size_t length) {
   const char *ptr = static_cast<const char *>(buffer);
   while (length > 0) {
-    ssize_t bytes_sent = send(socket, ptr, length, 0);
+    ssize_t bytes_sent = send(socket, ptr, length, MSG_NOSIGNAL);
     if (bytes_sent < 0) {
       if (errno == EINTR)
         continue;
@@ -172,12 +172,30 @@ void handle_command(const std::string &command_str, int client_socket) {
     } else {
       response = "ERROR: Invalid SET_FAN_SPEED command format";
     }
+  } else if (command == "SET_FAN_SPEEDS") {
+    std::string fan1_speed, fan2_speed;
+    ss >> fan1_speed >> fan2_speed;
+    if (!fan1_speed.empty() && !fan2_speed.empty() && !has_extra_tokens(ss)) {
+      response = set_fan_speeds(fan1_speed, fan2_speed);
+    } else {
+      response = "ERROR: Invalid SET_FAN_SPEEDS command format";
+    }
+  } else if (command == "GET_FAN_SPEEDS_RESULT") {
+    response = has_extra_tokens(ss) ? "ERROR: Invalid GET_FAN_SPEEDS_RESULT command format"
+                                    : get_fan_speeds_result();
   } else if (command == "SET_FAN_MODE") {
     std::string remainder;
     std::getline(ss, remainder);
     remainder = trim(remainder);
+    // MANUAL may bring the speeds of both fans along.
+    std::stringstream arguments(remainder);
+    std::string name, fan1_speed, fan2_speed;
+    arguments >> name >> fan1_speed >> fan2_speed;
     if (remainder.empty()) {
       response = "ERROR: Invalid SET_FAN_MODE command format";
+    } else if (normalize_mode(name) == "MANUAL" && !fan2_speed.empty() &&
+               !has_extra_tokens(arguments)) {
+      response = set_manual_fan_mode(fan1_speed, fan2_speed);
     } else {
       std::string mode = normalize_mode(remainder);
       response = set_fan_mode(mode);
