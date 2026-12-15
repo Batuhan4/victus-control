@@ -225,6 +225,21 @@ void older_backend()
     expect(wait_for([] { return fans_are(2000, 2000); }), "also when the window closes: " + fans_now());
 }
 
+void older_backend_failed_mode()
+{
+    backend->with([](auto &s) { s.old = true; });
+    Cooling cooling;
+    backend->hold("SET_FAN_SPEED 1");
+    cooling.move_to(8);
+    expect(wait_for([] { return backend->seen("SET_FAN_SPEED 1"); }), "fan 1 should be accepted");
+    backend->with([](auto &s) { s.fails["SET_FAN_MODE MAX"] = "ERROR: Failed to write fan mode"; });
+    cooling.card->choose_mode("MAX");
+    backend->release();
+    expect(wait_for([] { return backend->seen("SET_FAN_MODE MAX"); }, 13000), "the replacement should be attempted");
+    expect(fans_are(5800, 6100), "a failed replacement must not drop the accepted legacy fan 2: " + fans_now());
+    expect(wait_for([&] { return cooling.card->current_mode == "MANUAL"; }), "the card should still show Manual");
+}
+
 void broken_reply(const std::string &bytes)
 {
     Cooling cooling;
@@ -372,6 +387,7 @@ int main(int argc, char **argv)
         {"failed-speed", failed_speed},
         {"failed-fan2", failed_fan2},
         {"older-backend", older_backend},
+        {"older-backend-failed-mode", older_backend_failed_mode},
         {"reply-truncated", [] { broken_reply(std::string("\2\0\0\0O", 5)); }},
         {"reply-oversized", [] { broken_reply(std::string("\0\0\1\0", 4)); }},
         {"reply-missing", [] { broken_reply(""); }},

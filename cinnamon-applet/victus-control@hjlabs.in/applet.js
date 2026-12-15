@@ -192,9 +192,8 @@ class Backend {
             reply = await this._exchange('SET_FAN_SPEED 1 ' + both[2], true);
         if (isError(reply))
             return reply;
-        // Not worth the wait when something newer is in line already.
-        if (this._jobs.some(job => job.command.indexOf('SET_FAN_') === 0))
-            return 'ERROR: Replaced by a newer choice';
+        // Finish the accepted legacy pair before attempting a replacement.
+        // A queued replacement may fail, leaving fan 2 without its target.
         return this._exchange('SET_FAN_SPEED 2 ' + both[3], true);
     }
 

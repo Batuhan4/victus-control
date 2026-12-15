@@ -302,6 +302,18 @@ const other = (daemon, line) => daemon.answer(line);
 // ---- the sequences -----------------------------------------------------------
 
 const tests = {
+    async 'older backend failed replacement keeps accepted fan 2'() {
+        let { applet, daemon } = await start({ old: true });
+        daemon.hold('SET_FAN_SPEED 1');
+        speed(applet, 5);
+        await advance(300);
+        daemon.fails['SET_FAN_MODE MAX'] = 'ERROR: Failed to write fan mode';
+        applet._setFanMode('MAX');
+        await settle();
+        daemon.release();
+        await advance(GAP + 5000);
+        assert.deepStrictEqual([daemon.mode, daemon.fans], ['MANUAL', [4714, 4929]]);
+    },
     async 'brightness before the Manual acknowledgement'() {
         let { applet, daemon } = await start({ mode: 'AUTO', fans: [4714, 4900] });
         daemon.hold('SET_FAN_MODE');

@@ -42,6 +42,9 @@ static int fan_pair_request = 0;
 static std::string fan_pair_result = "OK";
 static int fan_pair_waiting = 0;
 static int fan_pair_waiting_generation = 0;
+// Keep the last complete saved profile even if a paired update fails after
+// fan 1. A new fan-2 target (or leaving MANUAL) resolves the partial update.
+static bool fan_pair_profile_pending = false; // guarded by fan_state_mutex
 static std::mutex mode_change_mutex;
 static std::string requested_mode = "AUTO";
 static std::atomic<bool> fan_mode_requires_root(false);
@@ -833,7 +836,7 @@ static void save_fan_state()
         std::lock_guard<std::mutex> lock(fan_state_mutex);
         state.mode = requested_mode;
         if (state.mode == "MANUAL") {
-            if (!last_fan1_speed || !last_fan2_speed) {
+            if (fan_pair_profile_pending || !last_fan1_speed || !last_fan2_speed) {
                 return;
             }
             state.fan1_rpm = last_fan1_speed;
@@ -1291,6 +1294,8 @@ static std::string apply_fan_mode(const std::string &mode, bool persist, int *ge
             if (mode != requested_mode) {
                 last_fan1_speed.reset();
                 last_fan2_speed.reset();
+                fan_pair_waiting = 0;
+                fan_pair_profile_pending = false;
             }
             requested_mode = mode;
         }
@@ -1366,6 +1371,10 @@ static std::string start_fan_pair(const std::string &fan1_speed, const std::stri
     int request = 0;
     {
         std::lock_guard<std::mutex> lock(fan_state_mutex);
+        // A mode switch can occur between applying MANUAL and starting its
+        // pair. An obsolete submission must not become the latest result.
+        if (requested_mode != "MANUAL" || generation != fan_thread_generation)
+            return kManualEndedError;
         request = ++fan_request_count;
         fan_pair_request = request;
         fan_pair_result = "PENDING";
@@ -1381,15 +1390,8 @@ static std::string start_fan_pair(const std::string &fan1_speed, const std::stri
         return fan_pair_failed(request, result, generation);
     }
 
-    {
-        // From here on this operation stands, so an older fan 2 target does not.
-        std::lock_guard<std::mutex> lock(fan_state_mutex);
-        fan_accepted_request[1] = std::max(fan_accepted_request[1].load(), request);
-        if (request > fan_pair_waiting) {
-            fan_pair_waiting = request;
-            fan_pair_waiting_generation = generation;
-        }
-    }
+    // Fan 2 was reserved under fan_apply_mutex when fan 1 was accepted,
+    // before another client could replace it or trigger failure recovery.
     std::thread([=]() {
         auto result = apply_fan_speed("2", fan2_speed, FanSpeedSource::ClientPair, generation, request);
         {
@@ -1561,6 +1563,8 @@ std::string restore_firmware_fan_control()
         requested_mode = "AUTO";
         last_fan1_speed.reset();
         last_fan2_speed.reset();
+        fan_pair_waiting = 0;
+        fan_pair_profile_pending = false;
     }
     return result;
 }
@@ -1715,6 +1719,19 @@ std::string get_gpu_temperature()
 	return std::to_string(static_cast<int>(std::lround(*gpu_temp)));
 }
 
+// Called with fan_apply_mutex and fan_state_mutex held. Reserve the second
+// target atomically with acceptance of the first, not in its caller after
+// releasing the apply lock. A newer accepted fan-2 target still wins.
+static void reserve_fan_pair(int generation, int request)
+{
+    if (request < fan_accepted_request[1])
+        return;
+    fan_accepted_request[1] = request;
+    fan_pair_waiting = request;
+    fan_pair_waiting_generation = generation;
+    fan_pair_profile_pending = true;
+}
+
 static std::string apply_fan_speed(const std::string &fan_num, const std::string &speed,
                                    FanSpeedSource source, int generation, int request)
 {
@@ -1768,6 +1785,9 @@ static std::string apply_fan_speed(const std::string &fan_num, const std::string
             return kManualEndedError;
         }
         if (replaced()) {
+            // A newer standalone fan-1 command need not supersede fan 2.
+            if (source == FanSpeedSource::ClientPair && index == 0)
+                reserve_fan_pair(generation, request);
             return kTargetReplacedError;
         }
         if (source == FanSpeedSource::RestoreLate &&
@@ -1794,6 +1814,15 @@ static std::string apply_fan_speed(const std::string &fan_num, const std::string
                 (index == 0 ? last_fan1_speed : last_fan2_speed) = clamped_speed;
                 if (from_client) {
                     fan_accepted_request[index] = std::max(fan_accepted_request[index].load(), request);
+                    if (source == FanSpeedSource::ClientPair && index == 0) {
+                        reserve_fan_pair(generation, request);
+                    } else if (index == 1) {
+                        // A successful fan-2 write completes or explicitly
+                        // supersedes the outstanding target, before saving.
+                        if (request >= fan_pair_waiting)
+                            fan_pair_waiting = 0;
+                        fan_pair_profile_pending = false;
+                    }
                 }
             }
             // Half of a two-fan operation is not a profile yet.

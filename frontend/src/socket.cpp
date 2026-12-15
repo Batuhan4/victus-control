@@ -201,14 +201,8 @@ std::string VictusSocketClient::deliver(const std::string &line)
     reply = send_command("SET_FAN_SPEED 1 " + fan1_rpm, false);
   if (reply != "OK")
     return reply;
-  {
-    // Not worth the wait when something newer is in line already.
-    std::lock_guard<std::mutex> lock(queue_mutex);
-    for (const Job &job : queue) {
-      if (job.line.rfind("SET_FAN_", 0) == 0)
-        return "ERROR: Replaced by a newer choice";
-    }
-  }
+  // Finish the accepted legacy pair before attempting a replacement.
+  // A queued replacement may fail, leaving fan 2 without its target.
   return send_command("SET_FAN_SPEED 2 " + fan2_rpm, false);
 }
 

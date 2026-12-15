@@ -124,6 +124,34 @@ int main(int argc, char **argv)
             rejected_fan = 2;
             ok &= expect(finished(), "the operation should end");
             ok &= expect(ask("GET_FAN_MODE") == "AUTO", "neither may a replaced one");
+        } else if (scenario == "manual-again-during-update" ||
+                   scenario == "legacy-fan1-during-update" ||
+                   scenario == "manual-again-after-failure") {
+            ok &= expect(finished(), "the first pair should complete");
+            ok &= expect(read(profile) == "MANUAL 4300 4600\n", "the first pair should be saved");
+            if (scenario == "manual-again-after-failure")
+                rejected_fan = 2;
+            ok &= expect(ask("SET_FAN_SPEEDS 3000 3200") == "OK", "fan 1 should accept the new speed");
+            if (scenario == "legacy-fan1-during-update") {
+                ok &= expect(ask("SET_FAN_SPEED 1 3500") == "OK", "another client may change fan 1");
+            } else if (scenario == "manual-again-after-failure") {
+                ok &= expect(finished(), "the failed pair should finish");
+                ok &= expect(ask("GET_FAN_SPEEDS_RESULT").rfind("ERROR", 0) == 0, "fan 2 should report failure");
+                rejected_fan = 0;
+                ok &= expect(ask("SET_FAN_MODE MANUAL") == "OK", "reselecting Manual should work");
+            } else {
+                ok &= expect(ask("SET_FAN_MODE MANUAL") == "OK", "reselecting Manual should work");
+            }
+            ok &= expect(read(profile) == "MANUAL 4300 4600\n", "a partial pair must not replace the saved profile");
+            if (scenario != "manual-again-after-failure") {
+                ok &= expect(finished(), "the second pair should finish");
+                ok &= expect(ask("GET_FAN_SPEEDS_RESULT") == "OK", "fan 2 should succeed");
+                auto expected = scenario == "legacy-fan1-during-update" ? "MANUAL 3500 3200\n" : "MANUAL 3000 3200\n";
+                ok &= expect(read(profile) == expected, "the completed targets should be saved");
+            } else {
+                ok &= expect(ask("SET_FAN_SPEED 2 3200") == "OK", "an explicit fan-2 repair should work");
+                ok &= expect(read(profile) == "MANUAL 3000 3200\n", "the repaired targets should be saved");
+            }
         } else if (scenario == "rejected-later") {
             ok &= expect(finished(), "the first operation should end");
             rejected_fan = 2;
