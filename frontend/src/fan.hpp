@@ -11,9 +11,8 @@
 #include "charts.hpp"
 #include "socket.hpp"
 
-// Four minutes of history at the two-second refresh. Chosen so the four axis
-// ticks land on whole minutes (-4m/-3m/-2m/-1m) instead of 3.75/2.5/1.25.
-inline constexpr size_t kHistorySamples = 120;
+// Four minutes of history, so the four axis ticks land on whole minutes.
+inline constexpr double kHistorySeconds = 240.0;
 
 class VictusFanControl
 {
@@ -101,14 +100,14 @@ private:
     };
     GtkWidget *history_box;
     GtkWidget *history_switch;
-    SeriesHistory cpu_history{kHistorySamples};
-    SeriesHistory gpu_history{kHistorySamples};
-    SeriesHistory fan1_history{kHistorySamples};
-    SeriesHistory fan2_history{kHistorySamples};
-    SeriesHistory cpu_load_history{kHistorySamples};
-    SeriesHistory gpu_load_history{kHistorySamples};
-    SeriesHistory ram_history{kHistorySamples};
-    SeriesHistory vram_history{kHistorySamples};
+    SeriesHistory cpu_history{kHistorySeconds};
+    SeriesHistory gpu_history{kHistorySeconds};
+    SeriesHistory fan1_history{kHistorySeconds};
+    SeriesHistory fan2_history{kHistorySeconds};
+    SeriesHistory cpu_load_history{kHistorySeconds};
+    SeriesHistory gpu_load_history{kHistorySeconds};
+    SeriesHistory ram_history{kHistorySeconds};
+    SeriesHistory vram_history{kHistorySeconds};
     ChartPanel panels[3];
     double hover_x = -1.0;          // pointer over the charts, -1 when away
     bool history_enabled = false;

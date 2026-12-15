@@ -12,18 +12,21 @@
 // units in one plot need two y scales, and then where the lines cross is an
 // accident of the scaling that reads as a relationship.
 
-// One series' samples, oldest first, capped at capacity.
+// Seconds on a clock that also runs while the laptop sleeps, so a sample taken
+// before is not drawn as if it were recent.
+double history_clock();
+
+// One series' samples of the last `seconds`, oldest first.
 class SeriesHistory {
 public:
-    explicit SeriesHistory(size_t capacity);
+    explicit SeriesHistory(double seconds);
 
-    void push(double value, bool valid);
-
-    size_t capacity() const { return capacity_; }
+    void push(double time, double value, bool valid);
 
     // Invalid samples (sensor absent, GPU asleep) leave a gap rather than a
     // line dropping to zero, which would read as a real measurement.
     struct Sample {
+        double time;
         double value;
         bool valid;
     };
@@ -31,7 +34,7 @@ public:
 
 private:
     std::deque<Sample> samples_;
-    size_t capacity_;
+    double seconds_;
 };
 
 struct ChartSeries {
@@ -48,12 +51,14 @@ struct ChartSeries {
 // the charts (`hover_x` >= 0, in pixels) a cursor marks that moment and the
 // labels give the values it had then.
 //
-// Every chart uses the same margins and the same sample window, so a column is
-// the same instant in all of them.
+// The right edge is `now`, and every sample is drawn at the time it was taken.
+// A backend that answered late leaves a gap rather than squeezing the axis.
+// Every chart uses the same margins and the same window, so a column is the
+// same instant in all of them.
 void draw_history_chart(cairo_t *cr, int width, int height,
                         const std::vector<ChartSeries> &series,
                         double y_min, double y_max,
-                        double window_seconds, double hover_x);
+                        double window_seconds, double now, double hover_x);
 
 // The mark beside a line's name: filled while the line is shown, hollow when
 // it is hidden.

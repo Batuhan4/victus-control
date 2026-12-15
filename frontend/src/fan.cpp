@@ -477,14 +477,15 @@ void VictusFanControl::refresh()
 
         // Recorded even while the charts are hidden, so turning them on shows
         // the period just gone rather than an empty grid.
-        cpu_history.push(cpu.reading, cpu.valid);
-        gpu_history.push(gpu.reading, gpu.valid);
-        fan1_history.push(fans[0].reading, fans[0].valid);
-        fan2_history.push(fans[1].reading, fans[1].valid);
-        cpu_load_history.push(cpu_load, cpu_load >= 0.0);
-        gpu_load_history.push(gpu_load, gpu_load_valid);
-        ram_history.push(ram, ram >= 0.0);
-        vram_history.push(vram_valid ? used / vram_total * 100.0 : 0.0, vram_valid);
+        const double now = history_clock();
+        cpu_history.push(now, cpu.reading, cpu.valid);
+        gpu_history.push(now, gpu.reading, gpu.valid);
+        fan1_history.push(now, fans[0].reading, fans[0].valid);
+        fan2_history.push(now, fans[1].reading, fans[1].valid);
+        cpu_load_history.push(now, cpu_load, cpu_load >= 0.0);
+        gpu_load_history.push(now, gpu_load, gpu_load_valid);
+        ram_history.push(now, ram, ram >= 0.0);
+        vram_history.push(now, vram_valid ? used / vram_total * 100.0 : 0.0, vram_valid);
         if (history_enabled) {
             for (auto &panel : panels)
                 gtk_widget_queue_draw(panel.area);
@@ -1119,6 +1120,6 @@ void VictusFanControl::draw_panel(GtkDrawingArea *, cairo_t *cr, int w, int h, g
     const ChartPanel *panel = static_cast<const ChartPanel *>(data);
     double low = 0.0, high = 1.0;
     auto_y_range(panel->series, panel->min_span, panel->step, 0.0, &low, &high);
-    draw_history_chart(cr, w, h, panel->series, low, high, kHistorySamples * 2.0,
-                       panel->owner->hover_x);
+    draw_history_chart(cr, w, h, panel->series, low, high, kHistorySeconds,
+                       history_clock(), panel->owner->hover_x);
 }

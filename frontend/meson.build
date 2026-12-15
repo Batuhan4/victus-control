@@ -10,6 +10,15 @@ executable('victus-control',
   install: true,
   install_dir: get_option('bindir'))
 
+frontend_charts_test = executable(
+  'frontend-charts-test',
+  sources: ['tests/charts_test.cpp', 'src/charts.cpp'],
+  include_directories: include_directories('src'),
+  dependencies: [dependency('gtk4')],
+  install: false)
+
+test('frontend-charts', frontend_charts_test)
+
 # Needs a display; xvfb-run provides one where there is none.
 frontend_controls_test = executable(
   'frontend-controls-test',

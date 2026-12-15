@@ -1,15 +1,22 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <string>
 
 #include "charts.hpp"
 
-SeriesHistory::SeriesHistory(size_t capacity) : capacity_(capacity) {}
+double history_clock() {
+    timespec now = {};
+    clock_gettime(CLOCK_BOOTTIME, &now);
+    return static_cast<double>(now.tv_sec) + now.tv_nsec / 1e9;
+}
 
-void SeriesHistory::push(double value, bool valid) {
-    samples_.push_back({value, valid});
-    while (samples_.size() > capacity_)
+SeriesHistory::SeriesHistory(double seconds) : seconds_(seconds) {}
+
+void SeriesHistory::push(double time, double value, bool valid) {
+    samples_.push_back({time, value, valid});
+    while (samples_.front().time < time - seconds_)
         samples_.pop_front();
 }
 
@@ -20,6 +27,9 @@ constexpr double kInk[3]      = {0.90, 0.93, 0.96};
 constexpr double kInkMuted[3] = {0.58, 0.65, 0.74};
 constexpr double kGridAlpha   = 0.16;
 constexpr double kFontSize    = 11.0;
+
+// Samples further apart than this many seconds are not joined by a line.
+constexpr double kGapSeconds  = 10.0;
 
 void set_ink(cairo_t *cr, const double rgb[3], double alpha = 1.0) {
     cairo_set_source_rgba(cr, rgb[0], rgb[1], rgb[2], alpha);
@@ -104,7 +114,7 @@ void draw_legend_key(cairo_t *cr, int width, int height, const double rgb[3], bo
 void draw_history_chart(cairo_t *cr, int width, int height,
                         const std::vector<ChartSeries> &series,
                         double y_min, double y_max,
-                        double window_seconds, double hover_x)
+                        double window_seconds, double now, double hover_x)
 {
     // Axis labels on the left, name and value of each line on the right.
     const double plot_x = 40.0;
@@ -114,10 +124,9 @@ void draw_history_chart(cairo_t *cr, int width, int height,
     if (series.empty() || y_max <= y_min || plot_w <= 8.0 || plot_h <= 8.0)
         return;
 
-    const size_t capacity = series.front().history->capacity();
-    if (capacity < 2)
-        return;
-    const double step_x = plot_w / static_cast<double>(capacity - 1);
+    auto to_x = [&](double time) {
+        return plot_x + plot_w * (1.0 - (now - time) / window_seconds);
+    };
 
     cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
     cairo_set_font_size(cr, kFontSize);
@@ -138,23 +147,28 @@ void draw_history_chart(cairo_t *cr, int width, int height,
     }
 
     const int minutes = static_cast<int>(std::lround(window_seconds / 60.0));
-    size_t shown_index = capacity - 1;
-    const size_t first_index = capacity - series.front().history->samples().size();
-    const bool hovering = hover_x >= plot_x + first_index * step_x && hover_x <= plot_x + plot_w;
-    if (hovering)
-        shown_index = static_cast<size_t>(std::lround((hover_x - plot_x) / step_x));
+    // All series are sampled together, so one index is the same moment in each.
+    const auto &moments = series.front().history->samples();
+    size_t shown_index = moments.empty() ? 0 : moments.size() - 1;
+    const bool hovering = !moments.empty() && hover_x >= to_x(moments.front().time) - 1.0 &&
+                          hover_x >= plot_x && hover_x <= plot_x + plot_w;
+    if (hovering) {
+        for (size_t i = moments.size(); i-- > 0;) {
+            if (std::abs(to_x(moments[i].time) - hover_x) < std::abs(to_x(moments[shown_index].time) - hover_x))
+                shown_index = i;
+        }
+    }
 
     const double axis_y = plot_y + plot_h + 15.0;
     if (hovering) {
         // While reading a moment, the axis names just that moment.
-        const double x = plot_x + shown_index * step_x;
+        const double x = to_x(moments[shown_index].time);
         set_ink(cr, kInkMuted, 0.6);
         cairo_move_to(cr, std::round(x) + 0.5, plot_y);
         cairo_line_to(cr, std::round(x) + 0.5, plot_y + plot_h);
         cairo_stroke(cr);
 
-        const int ago = static_cast<int>(std::lround(
-            (capacity - 1 - shown_index) * window_seconds / capacity));
+        const int ago = static_cast<int>(std::lround(now - moments[shown_index].time));
         if (ago >= 60)
             std::snprintf(label, sizeof(label), "%d min %d s ago", ago / 60, ago % 60);
         else
@@ -187,10 +201,7 @@ void draw_history_chart(cairo_t *cr, int width, int height,
         if (!entry.visible)
             continue;
 
-        // The window is fixed by capacity, so a partly filled buffer draws
-        // from the right and grows leftwards instead of being stretched.
         const auto &samples = entry.history->samples();
-        const size_t offset = capacity - samples.size();
 
         cairo_set_source_rgb(cr, entry.r, entry.g, entry.b);
         cairo_set_line_width(cr, 2.0);
@@ -200,12 +211,12 @@ void draw_history_chart(cairo_t *cr, int width, int height,
         // Invalid samples break the path so a gap stays a gap.
         bool drawing = false;
         for (size_t i = 0; i < samples.size(); i++) {
-            if (!samples[i].valid) {
+            if (!samples[i].valid || to_x(samples[i].time) < plot_x) {
                 drawing = false;
                 continue;
             }
-            const double x = plot_x + (offset + i) * step_x;
-            if (drawing)
+            const double x = to_x(samples[i].time);
+            if (drawing && samples[i].time - samples[i - 1].time <= kGapSeconds)
                 cairo_line_to(cr, x, to_y(samples[i].value));
             else
                 cairo_move_to(cr, x, to_y(samples[i].value));
@@ -213,9 +224,10 @@ void draw_history_chart(cairo_t *cr, int width, int height,
         }
         cairo_stroke(cr);
 
-        if (shown_index < offset || !samples[shown_index - offset].valid)
+        if (shown_index >= samples.size() || !samples[shown_index].valid ||
+            to_x(samples[shown_index].time) < plot_x)
             continue;
-        const double value = samples[shown_index - offset].value;
+        const double value = samples[shown_index].value;
         std::snprintf(label, sizeof(label), " %.0f%s", value, entry.unit.c_str());
         ends.push_back({&entry, to_y(value), to_y(value), entry.label + label});
     }
@@ -231,7 +243,7 @@ void draw_history_chart(cairo_t *cr, int width, int height,
     for (size_t i = ends.size(); i-- > 0; limit -= gap)
         ends[i].label_y = std::min(ends[i].label_y, limit);
 
-    const double mark_x = plot_x + shown_index * step_x;
+    const double mark_x = moments.empty() ? plot_x : to_x(moments[shown_index].time);
     for (const EndLabel &end : ends) {
         cairo_set_source_rgb(cr, end.series->r, end.series->g, end.series->b);
         cairo_arc(cr, mark_x, end.y, 4.0, 0, 2 * M_PI);
