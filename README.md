@@ -30,7 +30,7 @@ privileged backend, a GTK4 desktop app, and a GNOME Shell extension.
 
 <img src="docs/images/screenshot-dashboard.png" width="620" alt="victus-control dashboard">
 
-*One page: animated backlight preview above, analog fan dials and thermometers below.*
+*One page: how the laptop is doing and what the fans are up to, then the keyboard light.*
 
 </div>
 
@@ -65,7 +65,7 @@ privileged backend, a GTK4 desktop app, and a GNOME Shell extension.
 | 🎚️ | **Manual mode** | Eight RPM steps (~2000 ➜ 5800/6100 RPM) with per-fan precision and watchdog refreshes that keep settings alive through firmware quirks. |
 | 🌈 | **Animated lighting** | Single-zone and four-zone RGB, brightness, and rainbow / breathe / flow animations that keep running after the app is closed. |
 | 📊 | **Analog telemetry** | Fan dials whose blades turn with the real RPM, and thermometers that shift colour as they heat. |
-| 📈 | **History graphs** | Recent temperature, fan speed, CPU/GPU load, RAM and VRAM on a shared time axis. |
+| 📈 | **History graphs** | Recent temperature, fan speed, CPU/GPU load, RAM and VRAM, one chart per unit on the same time axis. |
 | 🖥️ | **Panel integration** | Fan and keyboard controls from the panel — a Cinnamon applet and a GNOME Shell extension. |
 
 > [!WARNING]
@@ -212,20 +212,24 @@ Press the OMEN key, or pick it from the desktop menu.
 
 Everything lives on one page, with a card per subsystem.
 
-**Cooling card** — a segmented control offers `Auto`, `Better Auto`, `Manual` and `Max`, one click each, with a line under it saying what the active profile does:
+**Cooling card** — opens with the answer in words, such as *Cool: 54°C* and who runs the fans at what speed. When the laptop is hot and a safer mode is available, a button beside it switches to that mode.
+
+A segmented control offers `Auto`, `Better Auto`, `Manual` and `Max`, one click each, with a line under it saying what the active profile does:
 
 - *Better Auto* keeps fans in manual PWM and adjusts RPM from temperature and utilisation — ideal for gaming or heavy workloads. It is the default on boards that support it, until you pick something else.
-- *Manual* shows a speed slider that maps positions to calibrated RPM steps; fan 2 honours the 10 s offset automatically.
+- *Manual* starts at the step nearest the current fan speed. The slider shows the RPM of fan 1 and what fan 2 gets; fan 2 honours the 10 s offset automatically.
 - *Max* runs both fans flat out, and is tinted amber while active so it never passes for the resting state.
 
 **The profile you pick is remembered.** The backend saves it (and the manual speed, in `Manual`) to `/var/lib/victus-control/fan.conf` and applies it again when the service starts, so `Max` is still `Max` after a reboot. It does not matter whether the choice was made in the app, the panel applet or the GNOME extension. A Manual profile is saved once both fan speeds have been applied successfully. If either target cannot be restored at startup, the firmware curve takes over.
 
-Fan speed and temperature are shown as analog dials with the digital value under each. The rotor blades turn at a rate derived from the measured RPM, and a stopped fan renders grey rather than merely still. Thermometers and readouts shift cyan → amber → red, crossing at 70 °C and 85 °C.
+Fan speed and temperature are shown as dials with the value and a word under each. The ring around a fan fills with its speed, and a stopped fan renders grey and says so. Temperatures count as warm from 70 °C and hot from 85 °C; both limits are marked on the thermometers.
 
 > [!NOTE]
 > On boards whose firmware exposes no fan speed targets, manual speed is removed from the card entirely and both `MANUAL` and `Better Auto` are dropped from the profile list, since both steer the fans through those targets. `AUTO` and `MAX` remain, and unless you saved `MAX` the backend leaves such boards on the firmware curve at start-up.
 
-**Keyboard card** — a switch turns the backlight on and off, a segmented control picks the lighting style, and the speed slider or colour picker appears depending on which style is selected. There is no Apply step; changing anything applies it.
+**Keyboard card** — a switch turns the backlight on and off and a segmented control picks the lighting style. *Solid* offers named colours and a picker for any other; on four-zone keyboards choose the keys first, or click them in the preview. The animated styles show a speed slider instead. There is no Apply step; changing anything applies it.
+
+If the backend is not running, does not answer, or your user has no access to it yet, the window says so and gives the command that fixes it. It reconnects by itself.
 
 Backend status: `systemctl status victus-backend.service` (logs via `journalctl -u victus-backend`).
 
@@ -240,9 +244,10 @@ default; the choice is remembered.
 <img src="docs/images/telemetry-history.png" width="700" alt="Telemetry history chart">
 </div>
 
-Every trace shares one time axis along the bottom, and each has its own scale
-drawn as a parallel axis down the left in that trace's colour. Click a legend
-entry to add or remove a trace and its axis.
+There is one chart per unit: temperature, fan speed, and load and memory in
+percent, all on the same time axis. Click a legend entry to show or hide its
+line (load and memory start hidden), and move the pointer over a chart to read
+every line at that moment.
 
 | Trace | Source |
 | --- | --- |
@@ -253,35 +258,30 @@ entry to add or remove a trace and its axis.
 
 > [!NOTE]
 > Ranges fit the data rather than starting at zero, because a fan at 5300 of
-> 6000 RPM is a flat line on a zero-based axis. Both ends of every axis are
-> labelled, so a non-zero baseline is visible rather than implied.
-
-> [!TIP]
-> Lines are overlaid but scaled independently, so **where two lines cross means
-> nothing** — it is an artefact of the scaling. Compare each line against its
-> own colour-matched axis, not against the others.
+> 6000 RPM is a flat line on a zero-based axis. The axis is labelled, so a
+> non-zero baseline is visible rather than implied.
 
 ## Lighting effects
 
 | Effect | Behaviour |
 | --- | --- |
-| **Static colour** | One fixed colour — the classic behaviour |
-| **Rainbow cycle** | The whole keyboard walks the hue wheel |
+| **Solid** | One fixed colour — the classic behaviour |
+| **Rainbow** | The whole keyboard walks the hue wheel |
 | **Breathe** | The current colour fades in and out |
-| **Flow (river)** | On four-zone Omen keyboards the hue travels left-to-right across the zones, so the colour flows along the board. Not offered on single-zone hardware, which has no geometry for it |
+| **Flow** | On four-zone Omen keyboards the hue travels left-to-right across the zones, so the colour flows along the board. Not offered on single-zone hardware, which has no geometry for it |
 
 <div align="center">
-<img src="docs/images/screenshot-solid.png" width="560" alt="Solid style showing the colour picker">
+<img src="docs/images/screenshot-solid.png" width="560" alt="Solid style on a four-zone keyboard">
 <br>
-<em>Picking <b>Solid</b> swaps the speed slider for a colour picker — the card only shows the control that applies.</em>
+<em><b>Solid</b> on a four-zone keyboard: pick the keys, then a colour. The card only shows the controls that apply.</em>
 </div>
 
-- The **Speed** slider (1–100) sets the cycle rate.
+- The **Speed** slider sets how long one cycle takes, from 24 s down to about 1 s.
 - Picking a static colour stops the animation. Whichever you chose last, an effect or a solid colour, is restored after a reboot.
 - The animation runs in the backend, so lighting keeps going after the GUI is closed. It pauses while the backlight is switched off and resumes when it is switched back on.
 
 > [!TIP]
-> Controls that cannot do anything are not shown: **Flow** is absent on single-zone boards, the colour picker only appears for **Solid**, and the speed slider only for the animated styles.
+> Controls that cannot do anything are not shown: **Flow** is absent on single-zone boards, the colours only appear for **Solid**, and the speed slider only for the animated styles.
 
 ---
 
@@ -300,21 +300,22 @@ desktop app is not needed for everyday adjustments.
 
 <br>
 
-<img src="docs/images/cinnamon-applet.png" width="300" alt="Applet menu">
+<img src="docs/images/cinnamon-applet.png" width="360" alt="Applet menu">
 
-*Readings as tiles, sparklines under them, then one-click fan mode and lighting style.*
+*The verdict and the readings first, then fan mode and lighting, then the last ten minutes.*
 
 </div>
 
 | | In the menu |
 | :-: | --- |
-| 📊 | **Live telemetry** — CPU/GPU temperature and both fan RPMs as tiles; temperatures turn amber at 70 °C and red at 85 °C |
-| 🌀 | **Fan mode** — Auto and Max (plus Better Auto and Manual where the firmware supports them) as a row of buttons, the active one highlighted. Remembered across reboots |
-| ⌨️ | **Keyboard backlight** — on/off switch and a brightness slider |
-| 🌈 | **Lighting effect** — Static, Rainbow, Breathe (and Flow on four-zone boards) as a row of buttons, with a speed slider |
+| 📊 | **How it is doing** — a verdict in words, then CPU/GPU temperature and both fan speeds as tiles; warm from 70 °C, hot from 85 °C |
+| 🌀 | **Fan mode** — Auto and Max (plus Better Auto and Manual where the firmware supports them) as a row of buttons, with a line saying what the active one does. Manual adds a speed slider in RPM. Remembered across reboots |
+| ⌨️ | **Keyboard backlight** — on/off switch and, on single-zone boards, a brightness slider |
+| 🌈 | **Lighting style** — Solid, Rainbow, Breathe (and Flow on four-zone boards) as a row of buttons, with a speed slider |
 
 The panel itself shows CPU temperature by default; right-click → *Configure* to
-show fan RPM instead, or just the icon.
+show fan RPM instead, or just the icon. **History** at the bottom of the menu
+shows or hides the charts.
 
 ```bash
 bash cinnamon-applet/install.sh
