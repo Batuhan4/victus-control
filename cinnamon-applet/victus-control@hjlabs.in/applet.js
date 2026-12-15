@@ -29,7 +29,8 @@ const GROUP = 'victus';
 const MIN_RPM = 2000;
 const RPM_STEPS = 8;
 const DEFAULT_FAN_MAX_RPM = [5800, 6100];
-// The firmware ignores a fan speed that comes sooner after the other fan's.
+// What the backend waits between the fans: the firmware ignores a speed that
+// comes sooner after the other fan's.
 const FAN_GAP_SECONDS = 10;
 
 const WARM = 70;
@@ -80,6 +81,11 @@ function clamp(value, low, high) {
 
 function isError(reply) {
     return reply.indexOf('ERROR') === 0;
+}
+
+// What a backend says to a command from after its time.
+function isUnknown(reply) {
+    return reply === 'ERROR: Unknown command' || reply.indexOf('ERROR: Invalid fan mode') === 0;
 }
 
 // "ERROR: Failed to write" -> "Failed to write"
@@ -147,7 +153,7 @@ class Backend {
         while (this._jobs.length > 0) {
             let job = this._jobs.shift();
             try {
-                job.resolve(await this._exchange(job.command));
+                job.resolve(await this._deliver(job.command));
             } catch (e) {
                 this._disconnect();
                 job.reject(e);
@@ -169,16 +175,41 @@ class Backend {
         this._connection = null;
     }
 
-    async _exchange(command) {
+    /* A backend from before the two-fan commands refuses them without doing
+     * anything, and then gets the single steps instead. They follow each other
+     * at once: that backend keeps the gap itself, and drops fan 2 when the mode
+     * changes meanwhile. It answers nothing else for those ten seconds. After a
+     * lost connection the rest is dropped: a restarted backend may be in another
+     * mode by then. */
+    async _deliver(command) {
+        let reply = await this._exchange(command);
+        let both = /^(?:SET_FAN_SPEEDS|(SET_FAN_MODE MANUAL)) (\d+) (\d+)$/.exec(command);
+        if (!both || !isUnknown(reply))
+            return reply;
+
+        reply = both[1] ? await this._exchange(both[1]) : 'OK';
+        if (!isError(reply))
+            reply = await this._exchange('SET_FAN_SPEED 1 ' + both[2], true);
+        if (isError(reply))
+            return reply;
+        // Not worth the wait when something newer is in line already.
+        if (this._jobs.some(job => job.command.indexOf('SET_FAN_') === 0))
+            return 'ERROR: Replaced by a newer choice';
+        return this._exchange('SET_FAN_SPEED 2 ' + both[3], true);
+    }
+
+    async _exchange(command, sameConnection) {
         let bytes = encode(command);
         let fresh = !this._connection;
+        if (fresh && sameConnection)
+            throw new Error('Connection lost');
         if (fresh)
             await this._connect();
         try {
             await this._write(bytes);
         } catch (e) {
             // The backend was restarted: nothing was delivered, so once more.
-            if (fresh)
+            if (fresh || sameConnection)
                 throw e;
             this._disconnect();
             await this._connect();
@@ -462,6 +493,14 @@ class ValueSlider {
             GLib.source_remove(this._timer);
         this._timer = 0;
     }
+
+    // Sends now what would be sent when the slider rests.
+    flush() {
+        if (!this._timer)
+            return;
+        this.cancel();
+        this._onRest(this.step);
+    }
 }
 
 /* The last ten minutes of one measure. Temperature and RPM never share a plot:
@@ -567,11 +606,16 @@ class VictusApplet extends Applet.TextIconApplet {
 
         this._destroyed = false;
         this._pollSource = 0;
-        this._fan2Timer = 0;
         this._copiedTimer = 0;
         this._refreshing = false;
         this._needsProbe = true;
-        this._changes = 0;          // counts what the user changed; older answers are ignored
+        // Count what the user changed, so that older answers are ignored. One
+        // for each half of the menu: neither interrupts the other.
+        this._fanChanges = 0;
+        this._kbdChanges = 0;
+        // The backend sets fan 2 some time after fan 1, with or without this
+        // applet. True until it has said how that went.
+        this._fan2Pending = false;
 
         this._fanMode = '';
         this._effect = '';
@@ -602,7 +646,7 @@ class VictusApplet extends Applet.TextIconApplet {
                 this._refresh();
             } else {
                 // An old error is not news next time.
-                if (!this._fan2Timer)
+                if (!this._fan2Pending)
                     this._setFanNote('');
                 this._setKbdNote('');
             }
@@ -681,7 +725,7 @@ class VictusApplet extends Applet.TextIconApplet {
         this._kbdSwitch.actor.add_style_class_name('victus-item');
         this._kbdSwitch.actor.add_style_class_name('victus-group');
         this._kbdSwitch.label.add_style_class_name('victus-section');
-        this._kbdSwitch.connect('toggled', (item, on) => this._setBrightness(on ? 255 : 0));
+        this._kbdSwitch.connect('toggled', (item, on) => this._setPower(on));
         this.menu.addMenuItem(this._kbdSwitch);
         this._kbdSlider = new ValueSlider({ icon: 'keyboard-brightness-symbolic', name: 'Brightness', steps: 256,
             format: step => Math.round(step / 2.55) + ' %', onRest: step => this._setBrightness(step) });
@@ -827,9 +871,9 @@ class VictusApplet extends Applet.TextIconApplet {
     }
 
     async _setFanMode(mode) {
-        let change = ++this._changes;
+        let change = ++this._fanChanges;
         let before = this._fanMode;
-        this._stopFan2();
+        this._fan2Pending = false;
         this._fanSlider.cancel();
 
         // Shown at once and put back if it fails.
@@ -838,25 +882,40 @@ class VictusApplet extends Applet.TextIconApplet {
         this._setFanNote('', 'Switching to ' + modeOf(mode).label + '…');
         this._showParts();
 
-        let done = await this._change('SET_FAN_MODE ' + mode, 'Could not switch to ' + modeOf(mode).label,
-            text => {
-                if (change === this._changes)
-                    this._fanMode = before;
-                this._fanModes.select(this._fanMode);
-                this._setFanNote(text + (modeOf(before) ? ' The fans are still on ' + modeOf(before).label + '.' : ''));
-            });
-        if (this._destroyed || change !== this._changes)
+        let command = 'SET_FAN_MODE ' + mode;
+        // Manual has no speed of its own: carry on from the current one. The
+        // speeds go along with the mode, so there is no Manual without them.
+        if (mode === 'MANUAL') {
+            this._fanSlider.set(this._stepFor(this._fan1 || MIN_RPM));
+            command += ' ' + this._speeds(this._fanSlider.step);
+        }
+
+        let problem = '';
+        let done = await this._change(command, 'Could not switch to ' + modeOf(mode).label, text => { problem = text; });
+        if (this._destroyed || change !== this._fanChanges)
             return;
-        if (done) {
+        if (done && mode === 'MANUAL') {
+            this._fan1Accepted();
+        } else if (done) {
             this._setFanNote('');
-            // Manual has no speed of its own: carry on from the current one.
-            if (mode === 'MANUAL') {
-                this._fanSlider.set(this._stepFor(this._fan1 || MIN_RPM));
-                this._setFanSpeed(this._fanSlider.step);
-            }
+        } else if (problem) {
+            // Say which mode is active now; that need not be the one before.
+            let now = await this._backend.send('GET_FAN_MODE').catch(() => '');
+            if (this._destroyed || change !== this._fanChanges)
+                return;
+            this._fanMode = modeOf(now) ? now : before;
+            this._fanModes.select(this._fanMode);
+            this._setFanNote(problem + this._modeNow());
+            // Speeds accepted before this are still being set.
+            this._fan2Pending = this._fanMode === 'MANUAL';
         }
         this._showSummary();
         this._showParts();
+    }
+
+    _modeNow() {
+        let mode = modeOf(this._fanMode);
+        return mode ? ' The fans are on ' + mode.label + '.' : '';
     }
 
     _rpm(fan, step) {
@@ -867,45 +926,60 @@ class VictusApplet extends Applet.TextIconApplet {
         return Math.round((rpm - MIN_RPM) / (this._fanMaxRpm[0] - MIN_RPM) * (RPM_STEPS - 1));
     }
 
-    // Fan 1 now, fan 2 after the gap. Sending both at once would make the
-    // backend hold every other command back for those ten seconds.
-    async _setFanSpeed(step) {
-        let change = ++this._changes;
-        this._stopFan2();
-        let failed = text => this._setFanNote(text + ' Move the slider to try again.');
-
-        this._setFanNote('', 'Setting fan 1…');
-        let done = await this._change('SET_FAN_SPEED 1 ' + this._rpm(0, step), 'Could not set fan 1', failed);
-        if (!done || this._destroyed || change !== this._changes)
-            return;
-
-        this._setFanNote('', 'Fan 1 is set. Fan 2 follows in ' + FAN_GAP_SECONDS + ' seconds.');
-        this._fan2Command = 'SET_FAN_SPEED 2 ' + this._rpm(1, step);
-        this._fan2Timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, FAN_GAP_SECONDS, () => {
-            this._fan2Timer = 0;
-            this._change(this._fan2Command, 'Could not set fan 2', failed).then(ok => {
-                if (ok && !this._destroyed && change === this._changes)
-                    this._setFanNote('');
-            });
-            return GLib.SOURCE_REMOVE;
-        });
+    // Both fans at a step, the way the backend takes them.
+    _speeds(step) {
+        return this._rpm(0, step) + ' ' + this._rpm(1, step);
     }
 
-    _stopFan2() {
-        if (this._fan2Timer)
-            GLib.source_remove(this._fan2Timer);
-        this._fan2Timer = 0;
+    // Hands both speeds to the backend in one command. It sets fan 1 at once and
+    // fan 2 after the gap, unless something newer comes first.
+    async _setFanSpeed(step) {
+        let change = ++this._fanChanges;
+        this._fan2Pending = false;
+        this._setFanNote('', 'Setting the fans…');
+        let done = await this._change('SET_FAN_SPEEDS ' + this._speeds(step), 'Could not set the fans',
+            text => {
+                if (change === this._fanChanges)
+                    this._setFanNote(text + ' Move the slider to try again.');
+            });
+        if (done && !this._destroyed && change === this._fanChanges)
+            this._fan1Accepted();
+    }
+
+    _fan1Accepted() {
+        this._fan2Pending = true;
+        this._setFanNote('', 'Fan 1 is set. Fan 2 follows in ' + FAN_GAP_SECONDS + ' seconds.');
+    }
+
+    _showFan2Result(result) {
+        this._fan2Pending = false;
+        // An older backend does not know the question; it answered when all was done.
+        if (isError(result) && !isUnknown(result)) {
+            let text = 'Could not set fan 2 (' + detailOf(result) + ').';
+            global.logError(UUID + ': ' + text);
+            this._setFanNote(text + (this._fanMode === 'MANUAL' ? ' Move the slider to try again.' : this._modeNow()));
+            if (!this._menuOpen)
+                Main.notify('Victus Control', text);
+        } else if (!this._fanNote.has_style_class_name('victus-error')) {
+            this._setFanNote('');
+        }
+    }
+
+    // Comes after whatever the brightness slider was still about to send.
+    _setPower(on) {
+        this._kbdSlider.cancel();
+        this._setBrightness(on ? 255 : 0);
     }
 
     _setBrightness(value) {
-        this._changes++;
+        this._kbdChanges++;
         this._kbdSwitch.setToggleState(value > 0);
         this._kbdSlider.set(value);
         this._keyboardChange('SET_KBD_BRIGHTNESS ' + value, 'Could not change the light');
     }
 
     _setEffect(effect) {
-        this._changes++;
+        this._kbdChanges++;
         this._effect = effect;
         this._effects.select(effect);
         this._showParts();
@@ -913,7 +987,7 @@ class VictusApplet extends Applet.TextIconApplet {
     }
 
     _setEffectSpeed(speed) {
-        this._changes++;
+        this._kbdChanges++;
         this._keyboardChange('SET_KBD_EFFECT ' + this._effect + ' ' + speed, 'Could not change the speed');
     }
 
@@ -936,8 +1010,17 @@ class VictusApplet extends Applet.TextIconApplet {
         this._fanSupport = ['UNSUPPORTED', 'DISABLED'].indexOf(support) >= 0 ? support : 'SUPPORTED';
 
         let keyboard = await this._backend.send('GET_KEYBOARD_TYPE');
-        this._keyboard = isError(keyboard) ? 'SINGLE_ZONE' : keyboard;
-        this._hasColours = this._keyboard !== 'NONE' && !isError(await this._backend.send('GET_KEYBOARD_COLOR'));
+        // A failed answer says nothing about the keyboard: keep what is known,
+        // and ask again with the next reading.
+        if (!isError(keyboard))
+            this._keyboard = keyboard;
+        if (this._keyboard !== 'NONE') {
+            let colour = await this._backend.send('GET_KEYBOARD_COLOR');
+            if (!isError(colour))
+                this._coloursSeen = true;
+            this._hasColours = this._coloursSeen === true;
+            this._needsProbe = isError(keyboard) || !this._hasColours;
+        }
 
         for (let fan = 0; fan < 2; fan++) {
             let max = parseInt(await this._backend.send('GET_FAN_MAX_SPEED ' + (fan + 1)), 10);
@@ -960,10 +1043,12 @@ class VictusApplet extends Applet.TextIconApplet {
     }
 
     async _read() {
-        let changes = this._changes;
+        let fanChanges = this._fanChanges, kbdChanges = this._kbdChanges;
         let ask = command => this._backend.send(command);
         let number = async command => parseInt(await ask(command), 10);
 
+        // Before the mode: if fan 2 fails, the backend may leave Manual.
+        let result = this._fan2Pending ? await ask('GET_FAN_SPEEDS_RESULT') : 'PENDING';
         let mode = await ask('GET_FAN_MODE');
         if (this._needsProbe)
             await this._probe();
@@ -980,8 +1065,11 @@ class VictusApplet extends Applet.TextIconApplet {
             this._fanHistory.push(fan1);
         this._fan1 = fan1;
         this._cpu = cpu;
-        if (changes === this._changes)
+        if (fanChanges === this._fanChanges) {
             this._fanMode = isError(mode) ? '' : mode;
+            if (this._fan2Pending && result !== 'PENDING')
+                this._showFan2Result(result);
+        }
         this._showPanel();
 
         if (!this._menuOpen)
@@ -1001,12 +1089,14 @@ class VictusApplet extends Applet.TextIconApplet {
         this._connected = true;
 
         // What the user changed in the meantime is newer than these answers.
-        if (changes === this._changes) {
+        if (fanChanges === this._fanChanges) {
             this._fanModes.select(this._fanMode);
-            if (!this._fan2Timer && !this._fanNote.has_style_class_name('victus-error'))
+            if (!this._fan2Pending && !this._fanNote.has_style_class_name('victus-error'))
                 this._setFanNote('');
             if (!isNaN(target))
                 this._fanSlider.set(this._stepFor(target));
+        }
+        if (kbdChanges === this._kbdChanges) {
             if (!isNaN(brightness) && !this._kbdSlider.moving) {
                 this._kbdSlider.set(brightness);
                 this._kbdSwitch.setToggleState(brightness > 0);
@@ -1020,6 +1110,9 @@ class VictusApplet extends Applet.TextIconApplet {
             if (effect !== 'ERROR:') {
                 this._effect = effect;
                 this._effects.select(effect);
+                // Only a light with colours can be animated.
+                if (effect !== 'STATIC')
+                    this._hasColours = this._coloursSeen = true;
                 if (parseInt(speed, 10) > 0)
                     this._speedSlider.set(parseInt(speed, 10) - 1);
             }
@@ -1119,7 +1212,7 @@ class VictusApplet extends Applet.TextIconApplet {
         this._connected = false;
         this._needsProbe = true;
         this._helpMode = '';
-        this._stopFan2();
+        this._fan2Pending = false;
 
         this._title.text = title;
         setText(this._detail, text);
@@ -1150,13 +1243,10 @@ class VictusApplet extends Applet.TextIconApplet {
     }
 
     on_applet_removed_from_panel() {
+        // Removed before a slider had rested: its last position still counts.
+        [this._fanSlider, this._kbdSlider, this._speedSlider].forEach(slider => slider.flush());
         this._destroyed = true;
         this._reschedule();
-        // Removed between the two fans: the backend keeps the gap itself.
-        if (this._fan2Timer)
-            this._backend.send(this._fan2Command).catch(() => {});
-        this._stopFan2();
-        [this._fanSlider, this._kbdSlider, this._speedSlider].forEach(slider => slider.cancel());
         if (this._copiedTimer)
             GLib.source_remove(this._copiedTimer);
         this._copiedTimer = 0;
