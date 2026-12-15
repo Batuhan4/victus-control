@@ -25,6 +25,9 @@ std::string set_keyboard_effect(const std::string &name,
 
 // Returns "<NAME> <SPEED>", e.g. "FLOW 60".
 std::string get_keyboard_effect();
+// "R G B" that BREATHE pulses at full strength. The keyboard itself only shows
+// the dimmed frame of the moment, from which this cannot be worked out.
+std::string get_keyboard_effect_color();
 
 // Stops the animation thread and records STATIC as the chosen state, so the
 // choice survives a restart. Safe to call when nothing is running. Called when

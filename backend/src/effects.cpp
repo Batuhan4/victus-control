@@ -294,7 +294,9 @@ std::string set_keyboard_effect(const std::string &name,
     return "OK";
   }
 
-  if (effect == Effect::Breathe) {
+  const bool already_breathing = g_running.load(std::memory_order_acquire) &&
+      static_cast<Effect>(g_effect.load(std::memory_order_relaxed)) == Effect::Breathe;
+  if (effect == Effect::Breathe && !already_breathing) {
     std::lock_guard<std::mutex> base_lock(g_base_mutex);
     g_base_rgb = current_keyboard_rgb();
     // A black keyboard has nothing to pulse; fall back to white so the effect
@@ -329,6 +331,15 @@ std::string get_keyboard_effect() {
                       : Effect::Static;
   return std::string(effect_name(effect)) + " " +
          std::to_string(g_speed.load(std::memory_order_relaxed));
+}
+
+std::string get_keyboard_effect_color() {
+  std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+  if (!g_running.load(std::memory_order_acquire) ||
+      static_cast<Effect>(g_effect.load(std::memory_order_relaxed)) != Effect::Breathe)
+    return "ERROR: No effect with a colour of its own";
+  std::lock_guard<std::mutex> base_lock(g_base_mutex);
+  return rgb_to_triplet(g_base_rgb);
 }
 
 void stop_keyboard_effect() {

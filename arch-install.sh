@@ -331,7 +331,8 @@ start_services() {
     udevadm settle || true
 
     systemctl enable --now victus-healthcheck.service || true
-    systemctl enable --now victus-backend.service
+    systemctl enable victus-backend.service
+    systemctl restart victus-backend.service
     sleep 2
     systemctl is-active --quiet victus-backend.service
 }

@@ -1,0 +1,48 @@
+/* Victus Control applet. Fills are translucent greys and text keeps the theme's own colour (dimmed by
+ * opacity in applet.js), so the menu reads on light and dark themes alike. */
+.victus-menu .victus-item { padding: 3px 18px; }
+.victus-menu .victus-group { padding-top: 12px; }
+.victus-column { width: 344px; }
+.victus-wrap { width: 344px; }
+
+/* the answer at the top */
+.victus-hero { spacing: 12px; }
+.victus-badge { width: 42px; height: 42px; border-radius: 21px; background-color: rgba(0, 190, 230, 0.26); }
+.victus-badge.victus-warn { background-color: rgba(255, 167, 38, 0.40); }
+.victus-badge.victus-hot { background-color: rgba(255, 71, 87, 0.45); }
+.victus-hero-text { width: 290px; }
+.victus-title { font-size: 1.35em; font-weight: bold; }
+
+/* readings */
+.victus-tile { padding: 7px 4px; border-radius: 8px; background-color: rgba(128, 128, 128, 0.16); }
+.victus-tile.victus-warn { background-color: rgba(255, 167, 38, 0.32); }
+.victus-tile.victus-hot { background-color: rgba(255, 71, 87, 0.36); }
+.victus-value { font-size: 1.25em; font-weight: bold; }
+.victus-small { font-size: 0.9em; }
+
+.victus-section { font-weight: bold; }
+.victus-error { padding: 6px 10px; border-radius: 8px; background-color: rgba(255, 71, 87, 0.30); width: 324px; }
+
+/* one of a few, all in view */
+.victus-segments { padding: 3px; border-radius: 10px; background-color: rgba(128, 128, 128, 0.16); }
+.victus-segment { min-height: 20px; padding: 6px 4px; border-radius: 7px; border: 1px solid transparent; }
+.victus-segment:hover { background-color: rgba(128, 128, 128, 0.25); }
+.victus-segment:selected { font-weight: bold; background-color: rgba(0, 190, 230, 0.28); border: 1px solid rgba(0, 190, 230, 0.85); }
+.victus-segment.victus-loud:selected { background-color: rgba(255, 167, 38, 0.30); border: 1px solid rgba(255, 167, 38, 0.95); }
+.victus-segment:focus { border: 2px solid rgb(128, 128, 128); padding: 5px 3px; }
+
+.victus-slider { spacing: 10px; }
+.victus-slider-value { width: 80px; }
+
+.victus-button { min-height: 20px; padding: 6px 14px; border-radius: 8px; border: 1px solid transparent; background-color: rgba(128, 128, 128, 0.22); }
+.victus-button:hover { background-color: rgba(128, 128, 128, 0.38); }
+.victus-button:focus { border: 2px solid rgb(128, 128, 128); padding: 5px 13px; }
+.victus-button.victus-primary { font-weight: bold; background-color: rgba(0, 190, 230, 0.28); border: 1px solid rgba(0, 190, 230, 0.85); }
+.victus-button.victus-primary:hover { background-color: rgba(0, 190, 230, 0.45); }
+.victus-button.victus-primary:focus { border: 2px solid rgb(128, 128, 128); }
+.victus-button.victus-quiet { background-color: transparent; }
+.victus-button.victus-quiet:hover, .victus-button.victus-quiet:checked { background-color: rgba(128, 128, 128, 0.25); }
+.victus-button-box { spacing: 8px; }
+
+.victus-command { font-family: monospace; padding: 8px 10px; border-radius: 8px; background-color: rgba(128, 128, 128, 0.20); width: 324px; }
+.victus-graph { width: 344px; height: 74px; }

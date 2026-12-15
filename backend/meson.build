@@ -34,6 +34,32 @@ foreach scenario : ['manual', 'restore-mode-switch', 'restore-client-speed', 'in
   test('backend-fan-restore-' + scenario, backend_fan_restore_test, args: [scenario])
 endforeach
 
+# The two-fan commands, through the real command handler and fan controller.
+backend_fan_pair_test = executable(
+  'backend-fan-pair-test',
+  sources: ['tests/fan_pair_test.cpp', 'src/effects.cpp', 'src/fan.cpp', 'src/keyboard.cpp', 'src/validation.cpp'],
+  include_directories: include_directories('src'),
+  dependencies: [dependency('threads')],
+  link_args: ['-Wl,--wrap=execv'],
+  install: false)
+
+foreach scenario : ['client-gone', 'mode-cycle', 'newer-pair', 'newer-fan1', 'newer-fan2',
+                    'manual-again', 'failed-mode', 'failed-pair', 'failed-after-cycle',
+                    'failed-newer-fan2', 'rejected-fan1', 'rejected-fan2', 'rejected-later', 'invalid',
+                    'manual-again-during-update', 'legacy-fan1-during-update', 'manual-again-after-failure',
+                    'failed-exit-better-auto', 'rapid-pairs', 'shutdown-in-gap']
+  test('backend-fan-pair-' + scenario, backend_fan_pair_test, args: [scenario], timeout: 60)
+endforeach
+
+backend_effect_color_test = executable(
+  'backend-effect-color-test',
+  sources: ['tests/effect_color_test.cpp', 'src/effects.cpp', 'src/validation.cpp'],
+  include_directories: include_directories('src'),
+  dependencies: [dependency('threads')],
+  install: false)
+
+test('backend-effect-color', backend_effect_color_test)
+
 install_data(
 	'victus-backend.service',
 	install_dir: '/etc/systemd/system'

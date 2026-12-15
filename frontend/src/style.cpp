@@ -21,7 +21,6 @@ const char *kVictusCss = R"CSS(
 @define-color victus_text_dim    #8696ab;
 @define-color victus_warn        #ffa726;
 @define-color victus_hot         #ff4757;
-@define-color victus_ok          #00e676;
 
 /* GTK draws focus rings and selections from its own accent colours, which
    follow the desktop's accent (orange on Ubuntu) and would otherwise clash
@@ -65,8 +64,8 @@ windowcontrols > button {
   border-radius: 999px;
   padding: 0;
   margin: 0 2px;
-  min-width: 28px;
-  min-height: 28px;
+  min-width: 32px;
+  min-height: 32px;
   color: @victus_text_dim;
   letter-spacing: 0;
 }
@@ -136,32 +135,63 @@ scrollbar slider:hover {
   -gtk-icon-size: 13px;
 }
 
+/* The answer the window is opened for: a word and a number, then the detail. */
+.summary-badge {
+  -gtk-icon-size: 22px;
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: 999px;
+  color: @victus_accent;
+  background-color: alpha(@victus_accent, 0.14);
+}
+
+.summary.warn .summary-badge {
+  color: @victus_warn;
+  background-color: alpha(@victus_warn, 0.16);
+}
+
+.summary.hot .summary-badge {
+  color: #ff7a86;
+  background-color: alpha(@victus_hot, 0.20);
+}
+
+.summary-title {
+  font-size: 22px;
+  font-weight: 800;
+}
+
+.summary-detail {
+  font-size: 14px;
+  color: #b4c0cf;
+}
+
+.problem-icon {
+  -gtk-icon-size: 40px;
+  color: @victus_warn;
+}
+
+/* A command to run in a terminal. */
+.command {
+  font-family: "JetBrains Mono", "Ubuntu Mono", "DejaVu Sans Mono", monospace;
+  font-size: 13px;
+  background-color: @victus_well;
+  border: 1px solid @victus_border;
+  border-radius: 8px;
+  padding: 9px 12px;
+}
+
 /* A telemetry tile: one reading, in its own recessed panel. */
 .stat-tile {
   background-color: @victus_well;
   border: 1px solid @victus_border;
   border-radius: 10px;
-  padding: 12px 8px 10px 8px;
-}
-
-/* Something the user needs to know is limiting what they can do. */
-.notice {
-  color: @victus_warn;
-  font-size: 12px;
-  background-color: alpha(@victus_warn, 0.08);
-  border-left: 3px solid @victus_warn;
-  border-radius: 4px;
-  padding: 8px 10px;
+  padding: 12px 4px 10px 4px;
 }
 
 /* A standing fact about the hardware: present, but not shouting. */
 .footnote {
   color: @victus_text_dim;
-  font-size: 11.5px;
-}
-
-.error-text {
-  color: @victus_hot;
+  font-size: 13px;
 }
 
 .field-label {
@@ -185,8 +215,7 @@ scrollbar slider:hover {
 }
 
 .readout.warn { color: @victus_warn; }
-.readout.hot  { color: @victus_hot; }
-.readout.ok   { color: @victus_ok; }
+.readout.hot  { color: #ff7a86; }
 
 .readout-unit {
   font-family: "JetBrains Mono", "Ubuntu Mono", "DejaVu Sans Mono", monospace;
@@ -197,12 +226,11 @@ scrollbar slider:hover {
 
 .status-line {
   color: @victus_text_dim;
-  font-size: 12px;
+  font-size: 13px;
 }
 
-.mono {
-  font-family: "JetBrains Mono", "Ubuntu Mono", "DejaVu Sans Mono", monospace;
-  font-size: 11px;
+.error-text {
+  color: #ff7a86;
 }
 
 /* Buttons. */
@@ -232,8 +260,10 @@ button:disabled {
   border-color: alpha(@victus_border, 0.6);
 }
 
-button:focus-visible {
-  outline: 2px solid alpha(@victus_accent, 0.6);
+button:focus-visible,
+switch:focus-visible,
+scale:focus-visible > trough {
+  outline: 2px solid @victus_text;
   outline-offset: 1px;
 }
 
@@ -299,6 +329,44 @@ button.primary-action:hover {
   background-color: alpha(@victus_text_dim, 0.12);
   border-color: alpha(@victus_text_dim, 0.3);
   color: @victus_text_dim;
+}
+
+/* One line of a chart on or off: small, but as tall as any other target. */
+button.legend {
+  background: none;
+  border-color: transparent;
+  padding: 4px 8px;
+  min-height: 24px;
+  font-size: 12px;
+  font-weight: 600;
+  color: @victus_text_dim;
+}
+
+button.legend:checked {
+  color: @victus_text;
+}
+
+button.legend:hover {
+  background-color: alpha(@victus_text, 0.06);
+}
+
+button.swatch {
+  background: none;
+  border-color: transparent;
+  border-radius: 999px;
+  padding: 4px;
+}
+
+button.swatch:hover {
+  background-color: alpha(@victus_text, 0.14);
+}
+
+flowboxchild {
+  padding: 0;
+}
+
+flowboxchild:hover {
+  background: none;
 }
 
 /* Switch: pill track, round knob, accent when on. */
@@ -406,14 +474,6 @@ popover > contents {
 popover > arrow {
   background-color: @victus_surface;
   border: 1px solid @victus_border;
-}
-
-/* The drawn keyboard sits in its own recessed well. */
-.keyboard-stage {
-  background-color: @victus_well;
-  border: 1px solid @victus_border;
-  border-radius: 10px;
-  padding: 10px;
 }
 
 separator {

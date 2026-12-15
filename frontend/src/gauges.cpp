@@ -32,7 +32,8 @@ void draw_fan_rotor(cairo_t *cr, int width, int height, double angle,
                     double duty, bool spinning) {
   const double cx = width / 2.0;
   const double cy = height / 2.0;
-  const double outer = std::min(width, height) / 2.0 - 4.0;
+  const double ring = std::min(width, height) / 2.0 - 4.0;
+  const double outer = ring - 6.0;
   const double hub = outer * 0.20;
 
   duty = std::clamp(duty, 0.0, 1.0);
@@ -45,11 +46,15 @@ void draw_fan_rotor(cairo_t *cr, int width, int height, double angle,
   cairo_set_line_width(cr, 1.5);
   cairo_stroke(cr);
 
-  // A faint ring that brightens with speed, so the dial reads even at a glance.
+  // Speed as a ring that fills clockwise from the top: it can be read at a
+  // glance and stands still while the rotor turns.
+  cairo_set_line_width(cr, 4.0);
+  cairo_set_source_rgb(cr, 0.14, 0.19, 0.25);
+  cairo_arc(cr, cx, cy, ring, 0, 2 * M_PI);
+  cairo_stroke(cr);
   if (spinning) {
-    cairo_set_source_rgba(cr, 0.0, 0.85, 1.0, 0.15 + 0.5 * duty);
-    cairo_set_line_width(cr, 2.0);
-    cairo_arc(cr, cx, cy, outer - 1.0, 0, 2 * M_PI);
+    cairo_set_source_rgb(cr, 0.0, 0.85, 1.0);
+    cairo_arc(cr, cx, cy, ring, -M_PI / 2, -M_PI / 2 + 2 * M_PI * duty);
     cairo_stroke(cr);
   }
 
@@ -63,8 +68,7 @@ void draw_fan_rotor(cairo_t *cr, int width, int height, double angle,
     cairo_close_path(cr);
 
     if (spinning) {
-      // Leading edge slightly brighter than the body of the blade.
-      cairo_set_source_rgba(cr, 0.0, 0.72 + 0.28 * duty, 1.0, 0.30 + 0.45 * duty);
+      cairo_set_source_rgba(cr, 0.0, 0.85, 1.0, 0.42);
     } else {
       cairo_set_source_rgba(cr, 0.35, 0.42, 0.52, 0.55);
     }
@@ -125,15 +129,16 @@ void draw_thermometer(cairo_t *cr, int width, int height, double celsius,
     cairo_fill(cr);
   }
 
-  // Graduations down the side of the tube.
-  cairo_set_source_rgba(cr, 0.49, 0.55, 0.64, 0.55);
-  cairo_set_line_width(cr, 1.0);
-  for (int i = 1; i < 5; i++) {
-    double y = tube_top + tube_height * (i / 5.0);
-    cairo_move_to(cr, cx + tube_width / 2.0 + 2.0, y);
-    cairo_line_to(cr, cx + tube_width / 2.0 + 7.0, y);
+  // Where warm and hot begin, in their own colours.
+  cairo_set_line_width(cr, 2.0);
+  for (double limit : {70.0, 85.0}) {
+    const double y = tube_bottom - tube_height * (limit / max_celsius);
+    temperature_colour(limit, &r, &g, &b);
+    cairo_set_source_rgb(cr, r, g, b);
+    cairo_move_to(cr, cx + tube_width / 2.0 + 3.0, y);
+    cairo_line_to(cr, cx + tube_width / 2.0 + 9.0, y);
+    cairo_stroke(cr);
   }
-  cairo_stroke(cr);
 
   // Glass outline last so it sits over the mercury.
   cairo_set_source_rgb(cr, 0.14, 0.19, 0.25);
