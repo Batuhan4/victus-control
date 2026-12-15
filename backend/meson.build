@@ -49,6 +49,15 @@ foreach scenario : ['client-gone', 'mode-cycle', 'newer-pair', 'newer-fan1', 'ne
   test('backend-fan-pair-' + scenario, backend_fan_pair_test, args: [scenario], timeout: 60)
 endforeach
 
+backend_effect_color_test = executable(
+  'backend-effect-color-test',
+  sources: ['tests/effect_color_test.cpp', 'src/effects.cpp', 'src/validation.cpp'],
+  include_directories: include_directories('src'),
+  dependencies: [dependency('threads')],
+  install: false)
+
+test('backend-effect-color', backend_effect_color_test)
+
 install_data(
 	'victus-backend.service',
 	install_dir: '/etc/systemd/system'

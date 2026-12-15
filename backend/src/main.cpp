@@ -302,6 +302,12 @@ void handle_command(const std::string &command_str, int client_socket) {
     } else {
       response = "ERROR: Invalid GET_KBD_EFFECT command format";
     }
+  } else if (command == "GET_KBD_EFFECT_COLOR") {
+    if (!has_extra_tokens(ss)) {
+      response = get_keyboard_effect_color();
+    } else {
+      response = "ERROR: Invalid GET_KBD_EFFECT_COLOR command format";
+    }
   } else if (command == "SET_KBD_BRIGHTNESS") {
     std::string value;
     ss >> value;

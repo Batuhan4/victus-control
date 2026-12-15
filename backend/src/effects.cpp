@@ -331,6 +331,15 @@ std::string get_keyboard_effect() {
          std::to_string(g_speed.load(std::memory_order_relaxed));
 }
 
+std::string get_keyboard_effect_color() {
+  std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+  if (!g_running.load(std::memory_order_acquire) ||
+      static_cast<Effect>(g_effect.load(std::memory_order_relaxed)) != Effect::Breathe)
+    return "ERROR: No effect with a colour of its own";
+  std::lock_guard<std::mutex> base_lock(g_base_mutex);
+  return rgb_to_triplet(g_base_rgb);
+}
+
 void stop_keyboard_effect() {
   std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
   bool had_effect = g_thread.joinable();
