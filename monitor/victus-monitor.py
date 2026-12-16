@@ -43,6 +43,21 @@ REARM_MARGIN_C = 5.0
 # Hard rate limit per category regardless of hysteresis (seconds).
 RATE_LIMIT_S = 60.0
 
+# Consecutive firings of one category back off: 60 s, then 2 min, 4 min, ...
+# capped at BACKOFF_MAX_S. Hysteresis alone does not stop the monotony, because
+# a machine parked just above a threshold keeps dipping into the re-arm window
+# and climbing back out, which yields one alert a minute for hours.
+#
+# A streak resets only after a category stays quiet for BACKOFF_RESET_S *beyond*
+# the backoff it was already owed. Comparing against a bare interval instead
+# would let a long backoff satisfy its own reset condition and drop the delay
+# straight back to RATE_LIMIT_S, capping the ladder at that interval forever.
+BACKOFF_MAX_S = 3600.0
+BACKOFF_RESET_S = 900.0
+
+# How long the daemon should keep a bubble on screen.
+NOTIFY_TIMEOUT_MS = "5000"
+
 # Sustained-temperature alert thresholds: fire if temp stays above threshold
 # for the given duration continuously.
 CPU_SUSTAINED_85_SECS = 12.0
@@ -104,15 +119,47 @@ def parse_rpm(reply):
         return None
 
 
-def notify(summary, body):
-    # Always urgency=normal: most notification daemons (GNOME's Shell included)
-    # ignore -t on critical-urgency notifications and leave them on screen
-    # until dismissed, defeating the timeout below.
-    subprocess.Popen(
-        ["notify-send", "-a", APP_NAME, "-u", "normal", "-t", "5000",
-         "-i", "sensors-temperature-symbolic", summary, body],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+def _backoff_s(fire_count):
+    """Quiet period required before a category that has already fired
+    `fire_count` times may fire again."""
+    return min(RATE_LIMIT_S * (2 ** max(0, fire_count - 1)), BACKOFF_MAX_S)
+
+
+# Notification id the daemon assigned to each slot, so the next alert for that
+# slot can refresh the existing bubble instead of posting another one.
+_notify_ids = {}
+
+
+def notify(slot, summary, body):
+    """Post, or refresh in place, the one notification belonging to `slot`.
+
+    Always urgency=normal: most notification daemons (GNOME's Shell included)
+    ignore -t on critical-urgency notifications and leave them on screen until
+    dismissed, defeating the timeout below.
+
+    Expiring a bubble only takes it off the screen -- GNOME and Cinnamon both
+    keep it in the notification tray afterwards. So each slot also reuses its
+    notification id via --replace-id: the daemon then updates that one entry
+    rather than appending a new one, and the tray holds at most one item per
+    slot however long the machine runs unattended. Without this, hours of
+    hovering near a threshold leave hundreds of entries to dismiss by hand.
+    """
+    cmd = ["notify-send", "-a", APP_NAME, "-u", "normal",
+           "-t", NOTIFY_TIMEOUT_MS, "-i", "sensors-temperature-symbolic"]
+    previous = _notify_ids.get(slot)
+    if previous is not None:
+        cmd += ["-r", str(previous)]
+    cmd += ["-p", summary, body]
+
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=5.0)
+    except (OSError, subprocess.SubprocessError):
+        return
+    # -p echoes the id the daemon used. A daemon restart invalidates it, and the
+    # spec says an unknown replace-id is simply treated as a new notification.
+    assigned = result.stdout.strip()
+    if assigned.isdigit():
+        _notify_ids[slot] = int(assigned)
 
 
 class Category:
@@ -122,6 +169,7 @@ class Category:
         self.threshold_c = threshold_c
         self.armed = True
         self.last_fired = 0.0
+        self.fire_count = 0
 
     def should_fire(self, driving_temp_c, now):
         if driving_temp_c is None:
@@ -133,10 +181,13 @@ class Category:
             return False
         if driving_temp_c < self.threshold_c:
             return False
-        if now - self.last_fired < RATE_LIMIT_S:
+        if now - self.last_fired >= _backoff_s(self.fire_count) + BACKOFF_RESET_S:
+            self.fire_count = 0
+        if now - self.last_fired < _backoff_s(self.fire_count):
             return False
         self.armed = False
         self.last_fired = now
+        self.fire_count += 1
         return True
 
 
@@ -154,6 +205,7 @@ class SustainedAlert:
         self.above_since = None   # monotonic timestamp when streak started
         self.last_fired = 0.0
         self.armed = True
+        self.fire_count = 0
 
     def update(self, temp_c, now):
         """Call every poll tick. Returns True exactly when alert should fire."""
@@ -170,8 +222,12 @@ class SustainedAlert:
             if self.above_since is None:
                 self.above_since = now
             elapsed = now - self.above_since
-            if elapsed >= self.required_secs and now - self.last_fired >= RATE_LIMIT_S:
+            if now - self.last_fired >= _backoff_s(self.fire_count) + BACKOFF_RESET_S:
+                self.fire_count = 0
+            if (elapsed >= self.required_secs
+                    and now - self.last_fired >= _backoff_s(self.fire_count)):
                 self.last_fired = now
+                self.fire_count += 1
                 self.above_since = None
                 self.armed = False
                 return True
@@ -209,32 +265,38 @@ def main():
 
         # Sustained-temperature alerts (fire regardless of fan/mode state).
         if cpu_85.update(cpu, now):
-            notify("CPU running hot",
+            notify("cpu",
+                   "CPU running hot",
                    f"CPU above 85 °C for {CPU_SUSTAINED_85_SECS:.0f} s (now {cpu:.0f} °C). "
                    f"Check active workloads.")
 
         if cpu_90.update(cpu, now):
-            notify("CPU very hot",
+            notify("cpu",
+                   "CPU very hot",
                    f"CPU above 90 °C for {CPU_SUSTAINED_90_SECS:.0f} s (now {cpu:.0f} °C). "
                    f"Close heavy workloads.")
 
         if cpu_95.update(cpu, now):
-            notify("CPU critical temperature",
+            notify("cpu",
+                   "CPU critical temperature",
                    f"CPU above 95 °C for {CPU_SUSTAINED_95_SECS:.0f} s (now {cpu:.0f} °C). "
                    f"Close heavy workloads immediately.")
 
         if cpu_100.update(cpu, now):
-            notify("CPU dangerously hot",
+            notify("cpu",
+                   "CPU dangerously hot",
                    f"CPU above 100 °C for {CPU_SUSTAINED_100_SECS:.0f} s (now {cpu:.0f} °C). "
                    f"System may throttle or shut down.")
 
         if gpu_80.update(gpu, now):
-            notify("GPU running hot",
+            notify("gpu",
+                   "GPU running hot",
                    f"GPU above 80 °C for {GPU_SUSTAINED_80_SECS:.0f} s (now {gpu:.0f} °C). "
                    f"Check active workloads.")
 
         if gpu_85.update(gpu, now):
-            notify("GPU critical temperature",
+            notify("gpu",
+                   "GPU critical temperature",
                    f"GPU above 85 °C for {GPU_SUSTAINED_85_SECS:.0f} s (now {gpu:.0f} °C). "
                    f"Close heavy workloads immediately.")
 
@@ -249,7 +311,8 @@ def main():
 
         if hottest is not None and cooling_not_engaged and cooling.should_fire(hottest, now):
             reason = "fan mode is MANUAL" if mode == "MANUAL" else "the fans are barely spinning"
-            notify("Cooling may not keep up",
+            notify("cooling",
+                   "Cooling may not keep up",
                    f"{'CPU' if hottest == cpu else 'GPU'} is at {hottest:.0f} °C "
                    f"but {reason}. Consider Better Auto or a higher fan speed.")
 
