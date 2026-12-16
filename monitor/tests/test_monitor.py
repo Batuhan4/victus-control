@@ -123,6 +123,18 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(self.trace([row(85)] * 5, delays={(0, "GET_CPU_TEMP"): 4}),
                          [(16, "CPU running hot", None)])
 
+    def test_poll_gap_restarts_cpu_and_gpu_dwell(self):
+        # Samples at 0, 3, 10, 13, ...: only the stretch from 10 is continuous.
+        self.assertEqual(self.trace([row(85, 80)] * 7, delays={(2, "GET_CPU_TEMP"): 4}), [
+            (22, "CPU running hot", None),
+            (22, "GPU running hot", None),
+        ])
+
+    def test_exactly_two_poll_intervals_preserve_dwell(self):
+        # The accepted gap is inclusive: samples at 0, 3, 9 and 12.
+        self.assertEqual(self.trace([row(85)] * 4, delays={(2, "GET_CPU_TEMP"): 3}),
+                         [(12, "CPU running hot", None)])
+
     def test_fans_gate_emission_not_cooling_history(self):
         hot = row(83, fan1=2199, fan2=2199)
         self.assertEqual(self.trace([hot] + [row(78)] * 19 + [hot] * 2), [
@@ -242,6 +254,30 @@ class MonitorTests(unittest.TestCase):
             (3, "CPU dangerously hot", None),
             (63, "CPU dangerously hot", "41"),
             (78, "CPU dangerously hot", "41"),
+        ])
+
+    def test_repeated_replacement_failures_recover_without_resetting_backoff(self):
+        hot, cold = row(100), row(70)
+        rows = [hot] * 2 + [cold] * 18 + [hot] * 12 + [cold] + [hot] * 39
+        rejected = result("", 1)
+        self.assertEqual(self.trace(rows, [result("41"), rejected, rejected, result("42")]), [
+            (3, "CPU dangerously hot", None),
+            (63, "CPU dangerously hot", "41"),
+            (78, "CPU dangerously hot", "41"),
+            (93, "CPU dangerously hot", None),
+            (213, "CPU dangerously hot", "42"),
+        ])
+
+    def test_success_breaks_replacement_failure_streak(self):
+        hot, cold = row(100), row(70)
+        rows = [hot] * 2 + [cold] * 18 + [hot] * 7 + [cold] + [hot] * 44
+        rejected = result("", 1)
+        self.assertEqual(self.trace(rows, [result("41"), rejected, result("42"), rejected]), [
+            (3, "CPU dangerously hot", None),
+            (63, "CPU dangerously hot", "41"),
+            (78, "CPU dangerously hot", "41"),
+            (198, "CPU dangerously hot", "42"),
+            (213, "CPU dangerously hot", "42"),
         ])
 
     def test_real_pool_keeps_polling_with_all_three_slots_blocked(self):

@@ -176,8 +176,9 @@ class Alert:
         self.retry_at = 0.0
 
     def observe(self, temp, now):
-        # An unobserved gap cannot count as fifteen minutes of cooling.
+        # An unobserved gap proves neither sustained heat nor continuous cooling.
         if self.last_sample is not None and now - self.last_sample > 2 * POLL_INTERVAL_S:
+            self.above_since = None
             self.cool_since = None
         self.last_sample = now
         if temp is None or temp < self.threshold_c:
@@ -210,6 +211,7 @@ class Slot:
     def __init__(self, *alerts):
         self.alerts = sorted(alerts, key=lambda a: a.threshold_c, reverse=True)
         self.notify_id = None
+        self.replacement_failed = False
         self.pending = None
 
     def sample(self, temp, now):
@@ -219,10 +221,17 @@ class Slot:
                 self.pending = None
                 assigned, finished = future.result()
                 if assigned is None:
+                    # Retry a transient failure with the same ID. After two
+                    # failed replacements the server may no longer know it;
+                    # let the next scheduled attempt request a fresh ID.
+                    if self.replacement_failed:
+                        self.notify_id = None
+                    self.replacement_failed = self.notify_id is not None
                     alert.armed = True
                     alert.retry_at = finished + RETRY_S
                 else:
                     self.notify_id = assigned
+                    self.replacement_failed = False
                     alert.last_fired = finished
                     alert.fire_count += 1
 
