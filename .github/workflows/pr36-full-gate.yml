@@ -1,4 +1,4 @@
-name: PR36 isolated full gate
+name: Victus isolated full gate
 on:
   push:
     branches: ['test/pr36-full-gate']
@@ -25,8 +25,8 @@ jobs:
         run: |
           set -euo pipefail
           export GIT_TERMINAL_PROMPT=0
-          sha=534b48c4a9446fdb5f4a52e47f4888f474edde49
-          tree=b7f19fc7c27a31b2c53f40cd1eee5375ed29cd70
+          sha=8859f1b5a52166a687e49cc07d743ef0378b8b94
+          tree=47b208e9f380d3b78a76ad917b14240856e9d574
           cd "$RUNNER_TEMP"
           git init --bare candidate.git
           git -C candidate.git fetch --no-tags --depth=1 https://github.com/Batuhan4/victus-control.git "$sha"
@@ -69,7 +69,7 @@ jobs:
                                  '--no-rebuild', '--num-processes', '1', '--print-errorlogs'])
           suite = unittest.defaultTestLoader.discover('monitor/tests')
           result = unittest.TextTestRunner(verbosity=2).run(suite)
-          py_ok = (result.testsRun == 18 and result.wasSuccessful() and not result.skipped
+          py_ok = (result.testsRun == 22 and result.wasSuccessful() and not result.skipped
                    and not result.expectedFailures and not result.unexpectedSuccesses)
           log = P('/tmp/build/meson-logs/testlog.json')
           rows = [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
@@ -84,6 +84,6 @@ jobs:
           if not (proc.returncode == 0 and len(rows) == 62 and {bare(r) for r in rows} == names
                   and all(r['result'] == 'OK' for r in rows) and node_ok and py_ok):
               sys.exit('Full gate failed: see the per-test output above')
-          print('PASS: 62/62 Meson including 29/29 Xvfb and 23/23 Cinnamon scenarios; 18/18 Python')
+          print('PASS: 62/62 Meson including 29/29 Xvfb and 23/23 Cinnamon scenarios; 22/22 Python')
           PY
           GATE
