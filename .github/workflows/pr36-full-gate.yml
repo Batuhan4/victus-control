@@ -1,0 +1,89 @@
+name: PR36 isolated full gate
+on:
+  push:
+    branches: ['test/pr36-full-gate']
+permissions: {}
+jobs:
+  full-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Build test environment without source or credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --pull --tag victus-gate:pr36 - <<'DOCKERFILE'
+          FROM debian:trixie-slim
+          RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              build-essential meson ninja-build pkg-config libgtk-4-dev \
+              python3 nodejs dbus dbus-x11 xvfb xauth xkb-data x11-xkb-utils \
+              fonts-dejavu-core adwaita-icon-theme \
+              && dbus-uuidgen --ensure
+          DOCKERFILE
+      - name: Verify and export the public candidate without Git credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          sha=534b48c4a9446fdb5f4a52e47f4888f474edde49
+          tree=b7f19fc7c27a31b2c53f40cd1eee5375ed29cd70
+          cd "$RUNNER_TEMP"
+          git init --bare candidate.git
+          git -C candidate.git fetch --no-tags --depth=1 https://github.com/Batuhan4/victus-control.git "$sha"
+          test "$(git -C candidate.git rev-parse FETCH_HEAD)" = "$sha"
+          test "$(git -C candidate.git rev-parse "$sha^{tree}")" = "$tree"
+          echo "Verified candidate $sha / tree $tree"
+          mkdir -m 755 candidate
+          git -C candidate.git archive "$sha" | tar -x -C candidate
+      - name: Build and run all Meson, Xvfb, Cinnamon and monitor tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          marker="$(cat /proc/sys/kernel/random/uuid)"
+          echo "::stop-commands::$marker"
+          trap 'echo "::$marker::"' EXIT
+          docker run --rm -i --network none --read-only --user 65534:65534 \
+            --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777,size=4g \
+            --mount "type=bind,source=$RUNNER_TEMP/candidate,target=/src,readonly" \
+            --workdir /src victus-gate:pr36 bash -seu <<'GATE'
+          export HOME=/tmp/home XDG_RUNTIME_DIR=/tmp/runtime GSETTINGS_BACKEND=memory GTK_A11Y=none
+          mkdir -m 700 "$HOME" "$XDG_RUNTIME_DIR"
+          meson setup /tmp/build /src --wrap-mode=nodownload
+          meson compile -C /tmp/build -j 2
+          meson introspect --tests /tmp/build > /tmp/tests.json
+          python3 -Bu - <<'PY'
+          import json, pathlib, subprocess, sys, unittest
+          P = pathlib.Path
+          tests = json.loads(P('/tmp/tests.json').read_text())
+          names = {t['name'] for t in tests}
+          backend = {n for n in names if n.startswith('backend-')}
+          frontend = {n for n in names if n.startswith('frontend-')}
+          xvfb = {t['name'] for t in tests if P(t['cmd'][0]).name == 'xvfb-run'}
+          if not (len(tests) == len(names) == 62 and len(backend) == 31 and len(frontend) == 30
+                  and 'frontend-charts' in frontend and 'cinnamon-applet' in names
+                  and xvfb == frontend - {'frontend-charts'}):
+              sys.exit('Wrong Meson or Xvfb coverage: ' + repr(tests))
+          print('Registered: 31 backend, 30 frontend (29 Xvfb), 1 Cinnamon')
+          proc = subprocess.run(['dbus-run-session', '--', 'meson', 'test', '-C', '/tmp/build',
+                                 '--no-rebuild', '--num-processes', '1', '--print-errorlogs'])
+          suite = unittest.defaultTestLoader.discover('monitor/tests')
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          py_ok = (result.testsRun == 18 and result.wasSuccessful() and not result.skipped
+                   and not result.expectedFailures and not result.unexpectedSuccesses)
+          log = P('/tmp/build/meson-logs/testlog.json')
+          rows = [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
+          def bare(row):
+              return row['name'].split(' / ')[-1].split(':')[-1].strip()
+          for row in rows:
+              print(bare(row), row['result'])
+          node = [r.get('stdout', '') for r in rows if bare(r) == 'cinnamon-applet']
+          node_ok = len(node) == 1 and '0 of 23 failed' in node[0].splitlines()
+          if node:
+              print(node[0])
+          if not (proc.returncode == 0 and len(rows) == 62 and {bare(r) for r in rows} == names
+                  and all(r['result'] == 'OK' for r in rows) and node_ok and py_ok):
+              sys.exit('Full gate failed: see the per-test output above')
+          print('PASS: 62/62 Meson including 29/29 Xvfb and 23/23 Cinnamon scenarios; 18/18 Python')
+          PY
+          GATE
