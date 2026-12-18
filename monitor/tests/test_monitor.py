@@ -45,10 +45,11 @@ def result(stdout, code=0):
 
 
 class MonitorTests(unittest.TestCase):
-    def trace(self, rows, responses=(), delays=None):
+    def trace(self, rows, responses=(), delays=None, suspends=None):
         deliveries = []
         tick = 0
         now = 0
+        suspended = 0
 
         def read(command):
             nonlocal now
@@ -57,10 +58,12 @@ class MonitorTests(unittest.TestCase):
             return rows[tick][command]
 
         def advance(seconds):
-            nonlocal tick, now
+            nonlocal tick, now, suspended
             self.assertEqual(seconds, 3)
-            now += seconds
             tick += 1
+            pause = (suspends or {}).get(tick, 0)
+            suspended += pause
+            now += seconds + pause
             if tick == len(rows):
                 raise EndTrace
 
@@ -74,8 +77,10 @@ class MonitorTests(unittest.TestCase):
                 raise answer
             return answer
 
-        clock = Mock(monotonic=lambda: now, sleep=advance)
-        with patch.object(monitor, "time", clock), patch.object(monitor, "query", read), \
+        clock = Mock(CLOCK_BOOTTIME=7, clock_gettime=lambda _: now,
+                     monotonic=lambda: now - suspended, sleep=advance)
+        with patch.object(monitor, "_elapsed", monitor._select_clock(clock)), \
+                patch.object(monitor, "time", clock), patch.object(monitor, "query", read), \
                 patch.object(monitor.subprocess, "run", run), self.assertRaises(EndTrace):
             monitor.monitor(InlinePool())
         return deliveries
@@ -129,6 +134,26 @@ class MonitorTests(unittest.TestCase):
             (22, "CPU running hot", None),
             (22, "GPU running hot", None),
         ])
+
+    def test_suspend_restarts_both_temperature_dwells(self):
+        # Awake clock: 0, 3, 6, 9, ...; boot clock jumps an hour at tick 3.
+        self.assertEqual(self.trace([row(85, 80)] * 8, suspends={3: 3600}), [
+            (3621, "CPU running hot", None), (3621, "GPU running hot", None),
+        ])
+
+    def test_delivery_backoff_after_resume_uses_the_same_clock(self):
+        hot, cool = row(83, mode="MANUAL"), row(70)
+        self.assertEqual(self.trace([cool, hot, cool] + [hot] * 19, suspends={1: 3600}), [
+            (3603, "Cooling may not keep up", None),
+            (3663, "Cooling may not keep up", "1"),
+        ])
+
+    def test_elapsed_clock_falls_back_when_boottime_is_unavailable(self):
+        missing = Mock(spec=["monotonic"])
+        unsupported = Mock(spec=["CLOCK_BOOTTIME", "clock_gettime", "monotonic"])
+        unsupported.clock_gettime.side_effect = OSError("unsupported clock")
+        for clock in (missing, unsupported):
+            self.assertIs(monitor._select_clock(clock), clock.monotonic)
 
     def test_exactly_two_poll_intervals_preserve_dwell(self):
         # The accepted gap is inclusive: samples at 0, 3, 9 and 12.
@@ -305,7 +330,7 @@ class MonitorTests(unittest.TestCase):
                 raise EndTrace
 
         clock = Mock(monotonic=lambda: now, sleep=advance)
-        with patch.object(monitor, "time", clock), \
+        with patch.object(monitor, "_elapsed", lambda: now), patch.object(monitor, "time", clock), \
                 patch.object(monitor, "query", row(105, 86, "MANUAL").get), \
                 patch.object(monitor.shutil, "which", return_value="notify-send"), \
                 patch.object(monitor.subprocess, "run", slow_send), self.assertRaises(EndTrace):
