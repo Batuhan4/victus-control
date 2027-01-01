@@ -72,6 +72,22 @@ GPU_SUSTAINED_85_SECS = 9.0
 APP_NAME = "Victus Control"
 
 
+def _select_clock(clock):
+    """Choose one monotonic time base for observations and delivery deadlines."""
+    try:
+        clock_id = clock.CLOCK_BOOTTIME
+        read = clock.clock_gettime
+        read(clock_id)  # The host kernel must support the advertised clock.
+    except (AttributeError, OSError):
+        return clock.monotonic
+    return lambda: read(clock_id)
+
+
+# Linux CLOCK_MONOTONIC stops during suspend: samples on either side of
+# sleep must not look like a continuous stretch of observed heat or cooling.
+_elapsed = _select_clock(time)
+
+
 def _recv_exact(sock, n):
     buf = b""
     while len(buf) < n:
@@ -156,7 +172,7 @@ def notify(previous, summary, body):
 
 def _deliver(previous, summary, body):
     assigned = notify(previous, summary, body)
-    return assigned, time.monotonic()
+    return assigned, _elapsed()
 
 
 class Alert:
@@ -258,7 +274,7 @@ class Slot:
         alert.armed = False
 
     def check_temperature(self, pool, component, temp):
-        alert = self.sample(temp, time.monotonic())
+        alert = self.sample(temp, _elapsed())
         if alert is not None:
             self.send(pool, alert,
                       f"{component} at least {alert.threshold_c:.0f} °C for "
@@ -303,7 +319,7 @@ def monitor(pool):
             hot_sensors.discard("GPU")
         if hot_sensors and hottest is not None and hottest < hot_limit:
             hottest = None
-        alert = cooling.sample(hottest, time.monotonic())
+        alert = cooling.sample(hottest, _elapsed())
         mode = query("GET_FAN_MODE")
         fan1 = parse_rpm(query("GET_FAN_SPEED 1"))
         fan2 = parse_rpm(query("GET_FAN_SPEED 2"))
